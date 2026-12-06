@@ -1,6 +1,0 @@
-package: github.com/amlun/linda
-import:
-- package: github.com/garyburd/redigo
-  subpackages:
-  - redis
-- package: github.com/sirupsen/logrus

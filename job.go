@@ -1,8 +1,8 @@
 package linda
 
 import (
-	"time"
 	"encoding/json"
+	"time"
 )
 
 // Job is the basic unit of this package

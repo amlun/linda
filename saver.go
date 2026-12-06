@@ -3,60 +3,74 @@ package linda
 import (
 	"errors"
 	neturl "net/url"
-	"github.com/sirupsen/logrus"
-	"strconv"
+	"sync"
 	"time"
 )
 
-var (
-	UnknownSaver = errors.New("unknown saver scheme")
-)
+var UnknownSaver = errors.New("unknown saver scheme")
 
-// Saver is job saved on [Storage]
-// it provides a unified API, support multi drivers
+// Saver stores job payloads and execution state.
+// Implementations must support concurrent calls from workers.
 type Saver interface {
-	Connect(url string, timeout time.Duration) error
+	Connect(rawURL string, timeout time.Duration) error
 	Close() error
 	Put(job *Job) error
 	Get(id string) (*Job, error)
 	Delete(id string) error
 }
 
-var saverMaps = make(map[string]Saver)
+var (
+	saverMutex     sync.RWMutex
+	saverFactories = map[string]func() Saver{
+		"redis":  func() Saver { return &RedisSaver{} },
+		"rediss": func() Saver { return &RedisSaver{} },
+	}
+)
 
-// RegisterSaver is used to register savers with scheme name
-// You can use your own saver driver
+// RegisterSaver registers a custom driver. For independently connected instances,
+// register a constructor with RegisterSaverFactory instead.
+// The supplied driver is reused on each NewSaver call for this scheme.
 func RegisterSaver(scheme string, saver Saver) {
-	logrus.Debugf("register saver [%s]", scheme)
-	if saver == nil {
+	if isNilDriver(saver) {
 		panic("Register saver is nil")
 	}
-	saverMaps[scheme] = saver
+	RegisterSaverFactory(scheme, func() Saver { return saver })
 }
 
-// NewSaver will get an instance of saver with url string
-// if there is no matched scheme, return error
-// now saver only support redis
-func NewSaver(rawUrl string) (Saver, error) {
-	url, err := neturl.Parse(rawUrl)
+// RegisterSaverFactory registers a constructor called for every NewSaver call.
+// Constructors must return a new driver and support concurrent calls.
+func RegisterSaverFactory(scheme string, factory func() Saver) {
+	if factory == nil {
+		panic("Register saver factory is nil")
+	}
+	saverMutex.Lock()
+	saverFactories[scheme] = factory
+	saverMutex.Unlock()
+}
+
+// NewSaver creates and connects a saver. The optional URL timeout is a positive
+// number of milliseconds; it defaults to 1000.
+func NewSaver(rawURL string) (Saver, error) {
+	u, err := neturl.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	scheme := url.Scheme
-	timeout, err := strconv.Atoi(url.Query().Get("timeout"))
+	saverMutex.RLock()
+	factory, ok := saverFactories[u.Scheme]
+	saverMutex.RUnlock()
+	if !ok {
+		return nil, UnknownSaver
+	}
+	timeout, err := connectionTimeout(u)
 	if err != nil {
-		timeout = 1000
+		return nil, err
 	}
-	if s, ok := saverMaps[scheme]; ok {
-		err := s.Connect(rawUrl, time.Duration(timeout)*time.Millisecond)
-		if err != nil {
-			return nil, err
-		}
-		return s, nil
+	s := factory()
+	if isNilDriver(s) {
+		return nil, errors.New("saver factory returned nil")
 	}
-	return nil, UnknownSaver
-}
-
-func init() {
-	RegisterSaver("redis", &RedisSaver{})
+	if err := s.Connect(rawURL, timeout); err != nil {
+		return nil, err
+	}
+	return s, nil
 }

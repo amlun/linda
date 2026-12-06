@@ -1,87 +1,189 @@
 package linda
 
 import (
-	"github.com/sirupsen/logrus"
+	"errors"
 	"strconv"
 	"sync"
-	"errors"
+
+	"github.com/sirupsen/logrus"
 )
 
 var (
-	broker            Broker
-	saver             Saver
-	initMutex         sync.Mutex
-	initialized       bool
-	config            *Config
-	quit              chan bool
+	initMutex sync.Mutex
+	current   *runtime
+
 	ErrNotInitialized = errors.New("you must init linda first")
+	ErrAlreadyRunning = errors.New("linda is already running")
 )
 
-// Open linda with config
-// get instance of broker
+// runtime owns one initialization's dependencies until all its goroutines stop.
+// Its configuration and backends never change after Init publishes it. The
+// running and closing flags are protected by initMutex.
+type runtime struct {
+	config Config
+	broker Broker
+	saver  Saver
+
+	quit       chan struct{}
+	runDone    chan struct{}
+	closed     chan struct{}
+	stopOnce   sync.Once
+	finishOnce sync.Once
+	closeOnce  sync.Once
+	running    bool
+	closing    bool
+}
+
+// Init initializes linda. Repeated calls while initialized leave the active
+// configuration and backends unchanged. A call during shutdown waits for it to
+// finish before initializing the next runtime.
 func Init(c Config, b Broker, s Saver) error {
-	initMutex.Lock()
-	defer initMutex.Unlock()
-	if !initialized {
-		logrus.Debugf("init linda...")
-		config = &c
-		quit = make(chan bool)
-		// init the broker
-		broker = b
-		// init the saver
-		saver = s
-		// set initialized true
-		initialized = true
-	}
-	return nil
-}
-
-// Close linda with close broker and saver
-func Close() {
-	initMutex.Lock()
-	defer initMutex.Unlock()
-	if initialized {
-		logrus.Debugf("close linda...")
-		broker.Close()
-		saver.Close()
-		initialized = false
-	}
-}
-
-func Quit() {
-	close(quit)
-}
-
-// Run linda, it also call init function self
-func Run() error {
-	if !initialized {
-		return ErrNotInitialized
-	}
-	defer Close()
-	if err := run(); err != nil {
-		return err
-	}
-	return nil
-}
-
-func run() error {
-	// poller
-	poller, err := newPoller()
+	c, err := c.normalized()
 	if err != nil {
 		return err
 	}
-	jobIDs := poller.poll(config.Queue, config.Timeout, config.Interval)
+	if isNilDriver(b) {
+		return errors.New("linda broker must not be nil")
+	}
+	if isNilDriver(s) {
+		return errors.New("linda saver must not be nil")
+	}
 
-	// workers
-	var monitor sync.WaitGroup
-	for i := 0; i < config.WorkerNum; i++ {
-		worker, err := newWorker(strconv.Itoa(i))
+	for {
+		initMutex.Lock()
+		if current == nil {
+			current = &runtime{
+				config:  c,
+				broker:  b,
+				saver:   s,
+				quit:    make(chan struct{}),
+				runDone: make(chan struct{}),
+				closed:  make(chan struct{}),
+			}
+			initMutex.Unlock()
+			return nil
+		}
+		if !current.closing {
+			initMutex.Unlock()
+			return nil
+		}
+		closed := current.closed
+		initMutex.Unlock()
+		<-closed
+	}
+}
+
+// Close stops polling, waits for pollers and in-flight workers, and closes the
+// backends once. Worker callbacks should call Quit instead of blocking in Close.
+func Close() {
+	initMutex.Lock()
+	r := current
+	if r == nil {
+		initMutex.Unlock()
+		return
+	}
+	r.closing = true
+	r.stop()
+	if !r.running {
+		r.finishOnce.Do(func() { close(r.runDone) })
+	}
+	initMutex.Unlock()
+	r.close()
+}
+
+// Quit requests a graceful stop. It is safe before Init and after shutdown, and
+// repeated or concurrent calls have no additional effect.
+func Quit() {
+	initMutex.Lock()
+	if current != nil {
+		current.stop()
+	}
+	initMutex.Unlock()
+}
+
+// Run starts the initialized runtime and blocks until it stops. Only one Run
+// may be active. A completed Run closes its own backends; call Init to run again.
+func Run() error {
+	initMutex.Lock()
+	r := current
+	if r == nil {
+		initMutex.Unlock()
+		return ErrNotInitialized
+	}
+	if r.running {
+		initMutex.Unlock()
+		return ErrAlreadyRunning
+	}
+	if r.closing {
+		initMutex.Unlock()
+		return ErrNotInitialized
+	}
+	r.running = true
+	initMutex.Unlock()
+
+	defer func() {
+		r.stop()
+		initMutex.Lock()
+		r.closing = true
+		initMutex.Unlock()
+		r.finishOnce.Do(func() { close(r.runDone) })
+		r.close()
+	}()
+	return r.run()
+}
+
+func (r *runtime) stop() {
+	r.stopOnce.Do(func() { close(r.quit) })
+}
+
+func (r *runtime) close() {
+	<-r.runDone
+	r.closeOnce.Do(func() {
+		if err := r.broker.Close(); err != nil {
+			logrus.Errorf("broker.Close error: %v", err)
+		}
+		if err := r.saver.Close(); err != nil {
+			logrus.Errorf("saver.Close error: %v", err)
+		}
+		initMutex.Lock()
+		if current == r {
+			current = nil
+		}
+		close(r.closed)
+		initMutex.Unlock()
+	})
+}
+
+func (r *runtime) run() error {
+	// Construct every process before starting any goroutines so a construction
+	// failure cannot leave a poller or worker behind.
+	pollers := make([]*poller, r.config.PollerNum)
+	for i := range pollers {
+		p, err := newPoller(r.broker, r.quit)
 		if err != nil {
 			return err
 		}
-		worker.work(jobIDs, &monitor)
+		pollers[i] = p
 	}
-	monitor.Wait()
+	pool := make([]*worker, r.config.WorkerNum)
+	for i := range pool {
+		w, err := newWorker(strconv.Itoa(i), r.broker, r.saver, r.config.Queue)
+		if err != nil {
+			return err
+		}
+		pool[i] = w
+	}
 
+	jobIDs := make(chan string)
+	var pollerMonitor, workerMonitor sync.WaitGroup
+	for _, w := range pool {
+		w.work(jobIDs, &workerMonitor)
+	}
+	for _, p := range pollers {
+		p.poll(jobIDs, r.config.Queue, r.config.Timeout, r.config.Interval, &pollerMonitor)
+	}
+	pollerMonitor.Wait()
+	close(jobIDs)
+	workerMonitor.Wait()
 	return nil
 }

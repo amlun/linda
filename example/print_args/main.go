@@ -1,66 +1,56 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"github.com/amlun/linda"
-	"github.com/sirupsen/logrus"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/amlun/linda"
+	"github.com/sirupsen/logrus"
 )
 
-func init() {
-	linda.RegisterWorkers("printArgs", PrintArgs)
-}
-
 func main() {
-	logrus.SetLevel(logrus.DebugLevel)
-	// broker
-	b, _ := linda.NewBroker("redis://localhost:6379/")
-	// saver
-	s, _ := linda.NewSaver("redis://localhost:6379/")
-	// config
-	c := linda.Config{
-		Queue:     "test",
-		Timeout:   60,
-		Interval:  time.Second,
-		WorkerNum: 4,
-	}
-	quit := signals()
-	linda.Init(c, b, s)
-	go func() {
-		defer func() {
-			linda.Quit()
-		}()
-		<-quit
-	}()
-
-	if err := linda.Run(); err != nil {
-		fmt.Println("Error:", err)
+	if err := run(); err != nil {
+		logrus.Error(err)
+		os.Exit(1)
 	}
 }
 
-func PrintArgs(args ...interface{}) error {
-	fmt.Println(args)
+func run() error {
+	linda.RegisterWorkers("printArgs", printArgs)
+	b, err := linda.NewBroker("redis://localhost:6379/")
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	s, err := linda.NewSaver("redis://localhost:6379/")
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if err := linda.Init(linda.Config{
+		Queue: "test", Timeout: 60, Interval: time.Second, WorkerNum: 4,
+	}, b, s); err != nil {
+		return err
+	}
+	defer linda.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGQUIT, syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	// Cancel this waiter if Run returns before a signal arrives.
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		<-waitCtx.Done()
+		linda.Quit()
+	}()
+	return linda.Run()
+}
+
+func printArgs(args ...interface{}) error {
+	fmt.Println(args...)
 	return nil
-}
-
-// Signal Handling
-func signals() <-chan bool {
-	quit := make(chan bool)
-	go func() {
-		signals := make(chan os.Signal)
-		defer close(signals)
-		signal.Notify(signals, syscall.SIGQUIT, syscall.SIGTERM, os.Interrupt)
-		defer signalStop(signals)
-		<-signals
-		quit <- true
-	}()
-	return quit
-}
-
-// Stops signals channel.
-func signalStop(c chan<- os.Signal) {
-	signal.Stop(c)
 }

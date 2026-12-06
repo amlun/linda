@@ -1,143 +1,219 @@
 package linda
 
 import (
+	"errors"
 	"fmt"
-	"github.com/garyburd/redigo/redis"
-	"github.com/sirupsen/logrus"
+	"math"
+	"sync"
 	"time"
+
+	"github.com/gomodule/redigo/redis"
+	"github.com/sirupsen/logrus"
 )
 
 const (
-	// QueueName
-	// the main queue name
+	// QueueName is the main queue name.
 	QueueName = "queue:%s"
-	// ReservedQueueName
-	// pop the job and send it to reserved queue
+	// ReservedQueueName contains jobs awaiting acknowledgement.
 	ReservedQueueName = "queue:%s:reserved"
-	// DelayedQueueName
-	// push the job back into delayed queue
+	// DelayedQueueName contains jobs scheduled for a later time.
 	DelayedQueueName = "queue:%s:delayed"
 )
 
-// RedisBroker  broker driver with redis
+// RedisBroker is a broker driver backed by Redis.
 type RedisBroker struct {
+	mu   sync.RWMutex
 	url  string
 	pool *redis.Pool
 }
 
-// Connect broker backend with url
-func (r *RedisBroker) Connect(rawUrl string, timeout time.Duration) error {
-	r.url = rawUrl
-	r.pool = &redis.Pool{
-		Dial: func() (redis.Conn, error) {
-			c, err := redis.DialURL(rawUrl, redis.DialConnectTimeout(timeout))
-			if err != nil {
-				return nil, err
-			}
-			return c, nil
-		},
-		MaxIdle:     3,
-		IdleTimeout: 180 * time.Second,
-		TestOnBorrow: func(c redis.Conn, t time.Time) error {
-			_, err := c.Do("PING")
-			return err
-		},
+// Connect validates the configuration and connects to the Redis backend.
+// A failed reconnect leaves the existing connection pool usable.
+func (r *RedisBroker) Connect(rawURL string, timeout time.Duration) error {
+	if r == nil {
+		return errRedisNotConnected
+	}
+	pool, err := newRedisPool(rawURL, timeout)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	previous := r.pool
+	r.url, r.pool = rawURL, pool
+	r.mu.Unlock()
+	if previous != nil {
+		return previous.Close()
 	}
 	return nil
 }
 
-// Close the broker
+// Close closes the broker. Closing a nil or unconnected broker is safe.
 func (r *RedisBroker) Close() error {
-	return r.pool.Close()
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	pool := r.pool
+	r.pool = nil
+	r.mu.Unlock()
+	if pool == nil {
+		return nil
+	}
+	return pool.Close()
 }
 
-// MigrateExpiredJobs is used for migrate expired jobs to ready queue
+func (r *RedisBroker) connection() (redis.Conn, error) {
+	if r == nil {
+		return nil, errRedisNotConnected
+	}
+	r.mu.RLock()
+	pool := r.pool
+	r.mu.RUnlock()
+	return getRedisConnection(pool)
+}
+
+// MigrateExpiredJobs appends at most 100 expired delayed jobs and 100 expired
+// reserved jobs to the ready queue per call. Each source keeps Redis score order
+// (with member order breaking ties), and existing ready jobs remain first.
 func (r *RedisBroker) MigrateExpiredJobs(queue string) {
-	r.migrateExpiredJobs(fmt.Sprintf(DelayedQueueName, queue), fmt.Sprintf(QueueName, queue))
-	r.migrateExpiredJobs(fmt.Sprintf(ReservedQueueName, queue), fmt.Sprintf(QueueName, queue))
-}
-
-func (r *RedisBroker) migrateExpiredJobs(from string, to string) {
-	conn := r.pool.Get()
-	defer conn.Close()
-	if _, err := conn.Do("EVAL", MigrateJobsScript, 2, from, to, time.Now().Unix()); err != nil {
+	if err := validateRedisQueue(queue); err != nil {
 		logrus.Error(err)
 		return
 	}
-	logrus.Debugf("migrate expired jobs from %s to %s", from, to)
+	conn, err := r.connection()
+	if err != nil {
+		logrus.Error(err)
+		return
+	}
+	defer conn.Close()
+	ready := fmt.Sprintf(QueueName, queue)
+	now := time.Now().Unix()
+	for _, source := range []string{DelayedQueueName, ReservedQueueName} {
+		if _, err := migrateJobsScript.Do(conn, fmt.Sprintf(source, queue), ready, now); err != nil {
+			logrus.Errorf("migrate expired jobs for queue %q: %v", queue, err)
+		}
+	}
 }
 
-// Reserve out a job [id] from broker with its life time
-// if the reserved job is out of time(second)
-// poller will kick it back in to ready queue
-// if time out is 0, it means the job will be delete directly
-func (r *RedisBroker) Reserve(queue string, timeout int64) (id string, err error) {
-	conn := r.pool.Get()
+// Reserve removes the next ready job and optionally reserves it for timeout
+// seconds. A zero timeout removes it directly. An empty queue returns "", nil.
+func (r *RedisBroker) Reserve(queue string, timeout int64) (string, error) {
+	if err := validateRedisQueue(queue); err != nil {
+		return "", err
+	}
+	expires, err := delayAt(timeout)
+	if err != nil {
+		return "", err
+	}
+	conn, err := r.connection()
+	if err != nil {
+		return "", err
+	}
 	defer conn.Close()
-	// reserve next job
+	var reply interface{}
 	if timeout > 0 {
-		id, err = redis.String(conn.Do("EVAL", ReserveScript, 2, fmt.Sprintf(QueueName, queue), fmt.Sprintf(ReservedQueueName, queue), delayAt(timeout)))
+		reply, err = reserveJobScript.Do(conn, fmt.Sprintf(QueueName, queue), fmt.Sprintf(ReservedQueueName, queue), expires)
 	} else {
-		id, err = redis.String(conn.Do("LPOP", fmt.Sprintf(QueueName, queue)))
+		reply, err = conn.Do("LPOP", fmt.Sprintf(QueueName, queue))
+	}
+	id, err := redis.String(reply, err)
+	if errors.Is(err, redis.ErrNil) {
+		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	logrus.Debugf("pop job {%s} from queue {%s}", id, queue)
+	if id == "" {
+		return "", errors.New("redis ready queue contains an empty job ID")
+	}
 	return id, nil
 }
 
-// Delete the reserved job [id] from broker
-// most of the time it means the job has been done successfully
+// Delete acknowledges a reserved job. Deleting an absent job is safe.
 func (r *RedisBroker) Delete(queue, id string) error {
-	conn := r.pool.Get()
-	defer conn.Close()
-	if _, err := conn.Do("ZREM", fmt.Sprintf(ReservedQueueName, queue), id); err != nil {
-		logrus.Error(err)
+	if err := validateRedisJobID(queue, id); err != nil {
 		return err
 	}
-	logrus.Infof("delete reserved job {%s} from queue {%s}", id, queue)
-	return nil
+	conn, err := r.connection()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Do("ZREM", fmt.Sprintf(ReservedQueueName, queue), id)
+	return err
 }
 
-// Release is used for release the reserved job and push it back in to ready queue withe a delay(second) time
-// this function maybe used for cron jobs
+// Release moves a reserved job to the delayed queue for delay seconds.
 func (r *RedisBroker) Release(queue, id string, delay int64) error {
-	conn := r.pool.Get()
-	defer conn.Close()
-	if _, err := conn.Do("EVAL", ReleaseScript, 2, fmt.Sprintf(DelayedQueueName, queue), fmt.Sprintf(ReservedQueueName, queue), id, delayAt(delay)); err != nil {
-		logrus.Error(err)
+	if err := validateRedisJobID(queue, id); err != nil {
 		return err
 	}
-	logrus.Infof("release job {%s} with delay {%d} to queue {%s}", id, delay, queue)
-	return nil
+	expires, err := delayAt(delay)
+	if err != nil {
+		return err
+	}
+	conn, err := r.connection()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = releaseJobScript.Do(conn, fmt.Sprintf(DelayedQueueName, queue), fmt.Sprintf(ReservedQueueName, queue), id, expires)
+	return err
 }
 
-// Push a job in to the queue
+// Push appends a job to the ready queue.
 func (r *RedisBroker) Push(queue, id string) error {
-	conn := r.pool.Get()
-	defer conn.Close()
-	if _, err := conn.Do("RPUSH", fmt.Sprintf(QueueName, queue), id); err != nil {
-		logrus.Error(err)
+	if err := validateRedisJobID(queue, id); err != nil {
 		return err
 	}
-	logrus.Infof("push job {%s} to queue {%s}", id, queue)
-	return nil
+	conn, err := r.connection()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Do("RPUSH", fmt.Sprintf(QueueName, queue), id)
+	return err
 }
 
-// Later is used for push a job in to the queue with a delay(second) time
-// the job should be handled in the future time
+// Later schedules a job to become ready after delay seconds.
 func (r *RedisBroker) Later(queue, id string, delay int64) error {
-	conn := r.pool.Get()
-	defer conn.Close()
-	if _, err := conn.Do("ZADD", fmt.Sprintf(DelayedQueueName, queue), delayAt(delay), id); err != nil {
-		logrus.Error(err)
+	if err := validateRedisJobID(queue, id); err != nil {
 		return err
 	}
-	logrus.Infof("push job {%s} with delay {%d} to queue {%s}", id, delay, queue)
+	expires, err := delayAt(delay)
+	if err != nil {
+		return err
+	}
+	conn, err := r.connection()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Do("ZADD", fmt.Sprintf(DelayedQueueName, queue), expires, id)
+	return err
+}
+
+func validateRedisQueue(queue string) error {
+	if queue == "" {
+		return errors.New("redis queue must not be empty")
+	}
 	return nil
 }
 
-func delayAt(delay int64) int64 {
-	return time.Now().Unix() + delay
+func validateRedisJobID(queue, id string) error {
+	if err := validateRedisQueue(queue); err != nil {
+		return err
+	}
+	if id == "" {
+		return errors.New("redis job ID must not be empty")
+	}
+	return nil
+}
+
+func delayAt(delay int64) (int64, error) {
+	now := time.Now().Unix()
+	if delay < 0 || delay > math.MaxInt64-now {
+		return 0, errors.New("redis delay must be nonnegative and fit a UNIX timestamp")
+	}
+	return now + delay, nil
 }

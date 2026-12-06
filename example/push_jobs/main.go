@@ -1,47 +1,43 @@
 package main
 
 import (
+	"os"
+	"time"
+
 	"github.com/amlun/linda"
 	"github.com/sirupsen/logrus"
-	"time"
 )
 
 func main() {
-	var err error
-	var b linda.Broker
-	var s linda.Saver
-	// broker
-	if b, err = linda.NewBroker("redis://localhost:6379/"); err != nil {
+	if err := run(); err != nil {
 		logrus.Error(err)
-		return
+		os.Exit(1)
 	}
-	// saver
-	if s, err = linda.NewSaver("redis://localhost:6379/"); err != nil {
-		logrus.Error(err)
-		return
+}
+
+func run() error {
+	b, err := linda.NewBroker("redis://localhost:6379/")
+	if err != nil {
+		return err
 	}
-	// job
-	var jobID = "1"
-	var queue = "test"
-	var job = &linda.Job{
-		ID:        jobID,
-		Queue:     queue,
-		Period:    60,
-		Retry:     3,
+	defer b.Close()
+	s, err := linda.NewSaver("redis://localhost:6379/")
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	job := &linda.Job{
+		ID: "1", Queue: "test", Period: 60, Retry: 3,
 		CreatedAt: time.Now(),
 		Payload: linda.Payload{
 			Class: "printArgs",
 			Args:  []interface{}{"a", "b", "c"},
 		},
 	}
-	// save job
-	if err = s.Put(job); err != nil {
-		logrus.Error(err)
-		return
+	// Store the payload before publishing its ID.
+	if err := s.Put(job); err != nil {
+		return err
 	}
-	// push to broker
-	if err = b.Push(queue, jobID); err != nil {
-		logrus.Error(err)
-		return
-	}
+	return b.Push(job.Queue, job.ID)
 }
