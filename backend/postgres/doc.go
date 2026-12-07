@@ -5,8 +5,11 @@
 // Connect calls and own the pools opened by those calls.
 //
 // URLs accept PostgreSQL/pgx options plus schema (default public) and timeout
-// (positive milliseconds, default 1000). Migrate explicitly creates the tables
-// and index in an existing schema. Opening a connection never changes the schema.
+// (positive milliseconds, default 1000). Other URL settings retain their original
+// encoding and order; use %20 for spaces, since '+' is literal. Migrate explicitly
+// creates the tables and index in an existing schema. Opening a connection never
+// changes the schema. Store transactions cover Linda's tables and do not join an
+// application's independently opened transaction.
 //
 // Reservations use database time, fresh lease tokens and short SKIP LOCKED claims.
 // No transaction remains open while a handler runs. Concurrent consumers do not

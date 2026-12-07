@@ -1,8 +1,21 @@
-# Package layout and driver extension
+# Architecture and driver extension
+
+[Documentation](README.md) · [Runtime](runtime.md) · [Testing](testing.md)
 
 The root `linda` package owns the runtime, workers, handler registration, connection
 factories and compatibility API. Storage implementations depend on `backend` and
 do not import the runtime, avoiding dependency cycles when adding drivers.
+
+```mermaid
+flowchart TD
+    App[Application] --> Runtime[linda runtime and factories]
+    App --> Drivers[Independent driver packages]
+    Runtime --> Drivers
+    Runtime --> Contract[backend contracts and job model]
+    Drivers --> Contract
+```
+
+## Package layout
 
 ```text
 linda/
@@ -14,7 +27,7 @@ linda/
 ├── internal/
 │   ├── driverutil/           Common URL timeout parsing
 │   └── backendtest/          Reusable Broker/Saver behavior tests
-├── docs/                     Architecture and PostgreSQL usage/operations
+├── docs/                     Runtime, driver, operations and testing guides
 ├── example/                  Runnable Redis and PostgreSQL examples
 ├── .github/workflows/        Redis/PostgreSQL test matrix
 ├── broker.go, saver.go       Root aliases and driver factory registration
@@ -43,6 +56,21 @@ New applications can import `github.com/amlun/linda/backend/redis` or
 The PostgreSQL driver can be used with the shared `backend.Job` model without
 importing the Linda runtime.
 
+### Wrapping a driver
+
+Workers keep calling `Saver.Get`/`Put` for independent persistence. Built-in methods
+delegate to their context implementations with a background context and the
+configured timeout. This preserves existing adapters that embed a driver and
+override the original methods: automatically calling newly promoted context
+methods would bypass those overrides. When using the new `Enqueue` helper or
+calling context methods directly, adapters must also implement the corresponding
+context methods to apply their transformations or hooks.
+
+`AtomicWith` is an explicit compatibility decision. A wrapper must only expose an
+atomic coordinator if that coordinator preserves the wrapper's persistence
+semantics as well as sharing the transaction resource. Matching URLs or promoted
+methods alone do not establish a safe transactional pair.
+
 ## Adding a driver
 
 1. Add a package under `backend/<driver>` and import `backend` for the shared types.
@@ -50,8 +78,10 @@ importing the Linda runtime.
    Methods must support concurrent pollers/workers; bound network/database calls.
 3. Register constructors through `linda.RegisterBrokerFactory` and
    `linda.RegisterSaverFactory`. Each constructor should return a new driver.
-4. Reuse `internal/backendtest.Run` in this repository and add storage-specific
-   integration tests for locking, transactions and lifecycle behavior.
+4. Reuse `internal/backendtest.Run` for in-repository tests and add storage-specific
+   integration tests for locking, transactions and lifecycle behavior. Go's
+   `internal` import boundary prevents external driver modules from importing this
+   helper; use the public contracts and equivalent behavior checks there.
 5. Implement optional capabilities when supported by the storage system.
 
 | Capability | Runtime behavior |
@@ -79,13 +109,22 @@ cannot provide atomic state/queue transitions. Drivers should expose portable
 errors with `errors.Is` where possible; callers of legacy Redis `Get` retain its
 exact `redis.ErrNil` behavior, while `GetContext` also matches `ErrJobNotFound`.
 
-Workers keep calling `Saver.Get`/`Put` while draining an attempt. Built-in methods
-delegate to their context implementations with a background context and the
-configured timeout. This preserves existing adapters that embed a driver and
-override the original methods: automatically calling newly promoted context
-methods would bypass those overrides. When using the new `Enqueue` helper or
-calling context methods directly, adapters must also implement the corresponding
-context methods to apply their transformations or hooks.
+## Capability selection
+
+Publishing and worker completion select capabilities independently:
+
+1. `Enqueue` validates the request, then asks `AtomicBroker.AtomicWith(saver)` for
+   a shared coordinator. If present, it calls only `AtomicBackend.Enqueue`.
+2. Otherwise it saves through `ContextSaver` when available, then publishes
+   through `ContextBroker` when available. Legacy methods are the fallback.
+3. Pollers use `LeaseBroker.ReserveLease` when supported and pass the complete
+   reservation to workers. Other brokers keep the migration/reserve path.
+4. Workers use transactional `Finish` only when both the lease capability and a
+   shared coordinator are available. Other workers save first, then acknowledge
+   or reschedule through the appropriate lease or legacy method.
+
+An error from a selected atomic operation is returned or logged without retrying
+through separate operations. This preserves the transaction's failure boundary.
 
 ## Resource ownership and shutdown
 

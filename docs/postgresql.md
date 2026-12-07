@@ -1,57 +1,71 @@
 # PostgreSQL
 
+[Documentation](README.md) · [Runtime](runtime.md) · [Redis](redis.md)
+
 Linda includes PostgreSQL broker and saver drivers built on pgx. The drivers use
-short database transactions; a handler never runs inside a queue transaction.
-The CI matrix exercises PostgreSQL 16 and 18.
+short database transactions; a handler runs after the reservation transaction has
+ended. The configured CI matrix includes PostgreSQL 16 and 18.
 
 ## Shared store
 
-Use one store when the broker and saver should commit together:
+Use one store when the broker and saver should commit together. This function
+publishes one job, processes it and drains before returning. It uses `context`,
+`fmt`, `time` and the root `linda` package:
 
 ```go
-ctx := context.Background()
-store, err := linda.NewPostgres(ctx,
-    "postgres://linda:password@localhost:5432/jobs?sslmode=require&timeout=2000")
-if err != nil {
-    return err
-}
-defer store.Close()
+func runPostgres(ctx context.Context, rawURL string) error {
+	store, err := linda.NewPostgres(ctx, rawURL)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
 
-// Run explicitly during installation or a controlled deployment step.
-if err := store.Migrate(ctx); err != nil {
-    return err
-}
-b, s := store.Broker(), store.Saver()
+	// Perform explicitly during installation or a controlled deployment step.
+	if err := store.Migrate(ctx); err != nil {
+		return err
+	}
+	b, s := store.Broker(), store.Saver()
+	defer b.Close()
+	defer s.Close()
 
-job := &linda.Job{
-    ID: "email-123", Queue: "emails", Retry: 3, CreatedAt: time.Now(),
-    Payload: linda.Payload{Class: "sendEmail", Args: []interface{}{"hello"}},
+	job := &linda.Job{
+		ID: fmt.Sprintf("email-%d", time.Now().UnixNano()),
+		Queue: "emails", Retry: 3, CreatedAt: time.Now(),
+		Payload: linda.Payload{Class: "sendEmail", Args: []interface{}{"hello"}},
+	}
+	if err := linda.Enqueue(ctx, b, s, job, 0); err != nil {
+		return err
+	}
+	linda.RegisterWorkers("sendEmail", func(args ...interface{}) error {
+		fmt.Println(args...)
+		linda.Quit()
+		return nil
+	})
+	if err := linda.Init(linda.Config{
+		Queue: "emails", Timeout: 120, Interval: 250 * time.Millisecond,
+		PollerNum: 2, WorkerNum: 8,
+	}, b, s); err != nil {
+		return err
+	}
+	defer linda.Close()
+	return linda.Run()
 }
-if err := linda.Enqueue(ctx, b, s, job, 0); err != nil {
-    return err
-}
-
-linda.RegisterWorkers("sendEmail", func(args ...interface{}) error {
-    // Perform an idempotent operation.
-    return nil
-})
-if err := linda.Init(linda.Config{
-    Queue: "emails", Timeout: 120, Interval: 250 * time.Millisecond,
-    PollerNum: 2, WorkerNum: 8,
-}, b, s); err != nil {
-    return err
-}
-return linda.Run()
 ```
 
 `Enqueue` takes a delay in seconds; zero publishes immediately. It automatically
 selects a transaction when `b` and `s` are views of the same store. The worker also
 automatically commits saved execution state and acknowledgment or rescheduling in
-one transaction. If either write fails, both changes roll back. A connection loss
+one transaction. This transaction covers Linda's job document and queue entry.
+`Store` does not expose a way to join an independently opened application
+transaction; handler side effects require application-level idempotence.
+
+If either write fails before commit, both changes roll back. A connection loss
 while waiting for the `COMMIT` response can leave the caller unsure whether the
 transaction committed; atomicity still holds. Inspect the saved ID and current
 queue/lease state before deciding how to recover. Retrying a committed enqueue
 returns `ErrJobExists`; retrying a committed finish returns `ErrLeaseLost`.
+
+### Resource ownership
 
 Closing a broker/saver view detaches that view. It does not close sibling views or
 the caller-owned store. `Run` closes the views passed to `Init`; the caller must
@@ -69,12 +83,19 @@ LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disabl
 Use `sslmode=disable` only for a local development connection. PostgreSQL's normal
 TLS options are passed through to pgx.
 
-## Schema and configuration
+## Connections and configuration
 
-Both `postgres://` and `postgresql://` are accepted. Normal pgx URL settings, such
-as `sslmode`, `connect_timeout`, `application_name` and `pool_max_conns`, are
-supported. Ordinary pgx parameters retain their original encoding and order: use
-`%20` for spaces, while `+` is a literal plus. For example,
+Both `postgres://` and `postgresql://` are accepted. For example:
+
+```text
+postgres://linda:password@localhost:5432/jobs?sslmode=disable&schema=linda&timeout=2000
+```
+
+Use TLS options appropriate to the deployment; `sslmode=disable` is intended for
+the local examples. Normal pgx URL settings, such as `sslmode`, `connect_timeout`,
+`application_name` and `pool_max_conns`, are supported. Ordinary pgx parameters
+retain their original encoding and order: use `%20` for spaces, while `+` is a literal
+plus. For example,
 `application_name=linda%20worker` and
 `options=-c%20statement_timeout%3D4000` pass through unchanged. Linda consumes two
 extra query parameters before passing the URL to pgx:
@@ -83,6 +104,9 @@ extra query parameters before passing the URL to pgx:
 | --- | --- | --- |
 | `timeout` | `1000` | Positive milliseconds, bounding connection establishment and each database operation. A shorter context deadline takes precedence. |
 | `schema` | `public` | Existing schema containing Linda's tables. Identifiers are quoted, independently of `search_path`. |
+
+Linda's own `schema` and `timeout` values use form-query decoding; encode a literal
+plus in a schema name as `%2B`. This is separate from the pgx URI rules above.
 
 Schema names must be nonempty valid UTF-8, contain no NUL, and fit PostgreSQL's
 63-byte identifier limit. Duplicate `schema` or `timeout` parameters are rejected.
@@ -102,8 +126,8 @@ CREATE SCHEMA linda AUTHORIZATION linda;
 
 `Migrate` creates these tables and their index, and can be called repeatedly.
 Concurrent migrations are serialized with a database advisory transaction lock.
-It requires table/index creation privileges in the selected schema; the runtime
-role needs only access to the existing tables and identity sequence.
+Migration requires table/index creation privileges in the selected schema; normal
+runtime connections use the existing objects.
 
 | Table | Contents |
 | --- | --- |
@@ -117,6 +141,19 @@ Expired tasks can be claimed directly, so no separate migration sweep is needed.
 There is intentionally no foreign key between the two tables, allowing the broker
 and saver to use different storage systems. JSON payload strings may include an
 escaped NUL; routing fields cannot.
+
+### Deployment and migrations
+
+Run `Migrate` with a deployment role before starting consumers. Opening a store
+only verifies connectivity, so missing tables are reported by the first storage
+operation. Runtime connections use schema `USAGE` and table `SELECT`, `INSERT`,
+`UPDATE` and `DELETE` privileges. Grant access on the actual objects created in the
+selected schema according to the deployment's role policy; runtime consumers do
+not need schema creation privileges.
+
+Keep migration ownership and credentials under application deployment control.
+`Migrate` initializes the current tables/index idempotently; it does not provide
+a versioned migration framework or repair an incompatible preexisting schema.
 
 ## Leases and delivery guarantees
 
@@ -157,17 +194,41 @@ each new logical job.
 
 The independent saver `Put` API remains an upsert. Broker `Push` and `Later` reject
 duplicate pending entries instead of resetting their lease or availability.
+For independent broker/saver pairs, `linda.Enqueue` calls `Put` before publishing:
+it can replace an existing saved document and then return `ErrJobExists` from the
+queue insert. That earlier save is not rolled back. Use a shared store for
+duplicate protection across both records, and use a new ID for each logical job.
 Missing saved records return `ErrJobNotFound`. Match these errors with `errors.Is`.
+
+| Error | Recovery meaning |
+| --- | --- |
+| `ErrJobNotFound` | The saved record is absent. Check publishing/retention state before handling a queued ID. |
+| `ErrJobExists` | A queue insert or shared-store enqueue found a duplicate. Shared enqueue rolls back both writes; independent enqueue may already have replaced the saved record. |
+| `ErrLeaseLost` | The attempt has expired, been replaced or already completed. Do not retry its state write through a separate saver. |
+| `ErrNotConnected` | The driver/view or its owning store is closed or uninitialized. |
+
+Wrapped PostgreSQL errors retain their SQLSTATE information. Shared enqueue also
+matches `ErrJobExists` for a duplicate insert. An uncertain commit requires state
+inspection even when a later retry returns `ErrJobExists` or `ErrLeaseLost`.
 
 ## Separate or mixed backends
 
-These constructors create separate pools, even for identical URLs:
+These constructors create separate pools, even for identical URLs. This function
+returns an independent pair; the caller closes both drivers:
 
 ```go
-b, err := linda.NewBroker(postgresURL)
-// Check err and defer b.Close().
-s, err := linda.NewSaver(postgresURL)
-// Check err and defer s.Close().
+func connectPostgres(rawURL string) (linda.Broker, linda.Saver, error) {
+	b, err := linda.NewBroker(rawURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, err := linda.NewSaver(rawURL)
+	if err != nil {
+		b.Close()
+		return nil, nil, err
+	}
+	return b, s, nil
+}
 ```
 
 They support the normal interfaces and lease checks, but cannot participate in
@@ -187,7 +248,7 @@ shutdown only polling is cancelled; in-flight handlers and result writes drain
 before the driver views close. Third-party legacy drivers without context methods
 retain their own timeout behavior.
 
-## Operations and tests
+## Operations
 
 Keep `pool_max_conns` within the database connection budget, accounting for every
 process and independent driver pool. The queue table is frequently updated and
@@ -195,22 +256,27 @@ deleted, so monitor autovacuum, table/index size and query latency. Remove retai
 completed job documents according to the application's retention policy.
 `LISTEN/NOTIFY` is not required; polling is the durable discovery mechanism.
 
+Driver operation failures are returned to explicit callers. Runtime polling,
+handler and completion failures are logged; `Run` does not aggregate them into
+its return value. Use application monitoring for queue age, job state, handler
+latency and persistent storage errors.
+
+## Testing
+
 Integration tests create unique temporary schemas and drop only those schemas.
-The test role therefore needs schema creation privileges. Connection-loss tests
-terminate only their own blocked session, identified by its PID, database, role
-and unique application name, then verify rollback and recovery using the same
-pool. Never point tests at a database whose role cannot safely create and clean up
-isolated schemas.
+The test role needs schema creation privileges. Connection-loss tests terminate
+only their own blocked session, identified by PID, database, role and unique
+application name, then verify rollback and recovery using the same pool.
 
 ```sh
 LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disable&timeout=5000' \
-  go test -race -shuffle=on ./...
+  go test -mod=readonly -race -shuffle=on -timeout=120s ./...
 ```
 
 Without `LINDA_POSTGRES_URL`, database integration tests skip; unit tests still run.
 The suite covers shared Broker/Saver behavior, concurrent claims and competing
 completions, stale lease rejection under different connection isolation defaults,
-lock waits across expiry, transaction rollback, cancellation during enqueue and
-finish, oversized routing index keys, preserved URL settings, server-side
-connection termination, pool recovery, independent connection lifecycle, schema
-quoting, and mixed Redis/PostgreSQL runtime execution.
+lock waits across expiry, rollback, cancellation, oversized routing index keys,
+URL settings, connection termination, pool recovery and mixed-backend execution.
+See the [testing guide](testing.md) for test-role requirements, targeted commands,
+CI versions and benchmarks.
