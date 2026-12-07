@@ -20,8 +20,9 @@ import (
 // LeaseRenew, when positive, extends token leases while a worker holds a
 // reservation. The interval must be shorter than Timeout. Each renewal asks
 // the broker for a fresh lease of Timeout seconds and keeps the same token.
-// Zero disables renewal. Init rejects a positive interval when the broker does
-// not implement LeaseRenewer, so a Redis broker cannot silently ignore it.
+// Zero disables renewal. Init enables it for a concrete PostgreSQL broker and
+// for a broker that implements LeaseRenewer itself. A wrapper that only embeds
+// a built-in broker does not inherit renewal, and Init rejects the interval.
 type Config struct {
 	Queue       string
 	Timeout     int64

@@ -18,18 +18,17 @@ type poller struct {
 }
 
 func newPoller(b Broker, quit <-chan struct{}) (*poller, error) {
+	return newPlannedPoller(b, planBroker(b), quit)
+}
+
+func newPlannedPoller(b Broker, plan brokerPlan, quit <-chan struct{}) (*poller, error) {
 	process, err := newProcess("poller")
 	if err != nil {
 		return nil, err
 	}
-	lease, _ := b.(LeaseBroker)
-	p := &poller{process: *process, broker: b, lease: lease, quit: quit}
-	// Lease brokers claim expired work directly. ReserveReady replaces the
-	// separate migration and reserve round trips for everyone else.
-	if lease == nil {
-		p.ready, _ = b.(ReserveReadyBroker)
-	}
-	return p, nil
+	return &poller{
+		process: *process, broker: b, lease: plan.lease, ready: plan.ready, quit: quit,
+	}, nil
 }
 
 // poll preserves the original internal entry point for legacy callers. Both

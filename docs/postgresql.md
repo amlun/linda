@@ -184,10 +184,13 @@ wait.
 `RenewLease` extends one live lease by a positive number of seconds and returns
 the same token with the new database expiry. It locks the row and rechecks the
 token and the database clock, so an expired or replaced lease returns
-`ErrLeaseLost` and changes nothing. `Config.LeaseRenew` makes Linda call it
-while a worker holds the reservation. The interval must be shorter than
-`Timeout`. Each renewal asks for a lease of `Timeout` seconds. Renewal does not
-stop the handler when the lease is lost.
+`ErrLeaseLost` and changes nothing. `Config.LeaseRenew` makes Linda call it for
+the whole hold, from the saved-record read through result persistence, on a
+concrete PostgreSQL broker. Embedding `*PostgresBroker` does not turn renewal
+on. The interval must be shorter than `Timeout`. The first wait is the earlier
+of that interval and half the time left on `ExpiresAt`. Each renewal asks for a
+lease of `Timeout` seconds. A transient error is retried; `ErrLeaseLost` stops
+renewal and does not cancel the handler.
 
 `QueueStats` counts claimable rows, live leases and future unleased rows for one
 queue. An expired lease counts as ready because it can be claimed directly.

@@ -59,6 +59,11 @@ importing the Linda runtime.
 
 ### Wrapping a driver
 
+`Init` is the application-facing binding. Pass the broker and saver once; that
+runtime keeps those values and the capability plan derived from them. It does
+not swap drivers, and it does not look the broker up again when a poller or
+worker starts.
+
 Workers keep calling `Saver.Get`/`Put` for independent persistence. Built-in methods
 delegate to their context implementations with a background context and the
 configured timeout. This preserves existing adapters that embed a driver and
@@ -66,6 +71,17 @@ override the original methods: automatically calling newly promoted context
 methods would bypass those overrides. When using the new `Enqueue` helper or
 calling context methods directly, adapters must also implement the corresponding
 context methods to apply their transformations or hooks.
+
+The same rule applies to broker shortcuts. `ReserveReady` runs only when the
+value passed to `Init` is a concrete `*RedisBroker`. A wrapper that embeds
+`*RedisBroker` and overrides `Reserve` or `MigrateExpiredJobs` is polled through
+those methods, even if `ReserveReady` is promoted or the wrapper also defines it.
+`LeaseBroker`, `LeaseRenewer` and `AtomicWith` are selected for a concrete
+`*PostgresBroker`, and for any other type that declares the capability itself.
+They are not selected merely because a built-in broker is embedded. A wrapper
+that needs the fast path or token leases should pass the concrete driver, or
+hold it in a named field and implement the capability methods it intends to
+expose.
 
 `AtomicWith` is an explicit compatibility decision. A wrapper must only expose an
 atomic coordinator if that coordinator preserves the wrapper's persistence
@@ -98,8 +114,8 @@ or publishing, so its rules must match the wrapper's actual routing behavior.
 | `AtomicBroker` | A coordinator returned by `AtomicWith(saver)` provides transactional enqueue and finish. |
 | `QueueInspector` | `QueueStats` reports logical ready, reserved and delayed depth without changing membership. |
 | `JobCanceler` | `Cancel` removes ready and delayed entries for one ID. A live reservation is left in place, and the saved record is not deleted. |
-| `LeaseRenewer` | `RenewLease` extends a live token lease and keeps the token. Linda calls it only when `Config.LeaseRenew` is positive. |
-| `ReserveReadyBroker` | `ReserveReady` migrates due IDs and reserves one ready ID in one round trip. The poller uses it instead of `MigrateExpiredJobs` plus `Reserve` when the broker is not a `LeaseBroker`. |
+| `LeaseRenewer` | `RenewLease` extends a live token lease and keeps the token. Linda calls it only when `Config.LeaseRenew` is positive and the broker is a concrete PostgreSQL broker or declares `LeaseRenewer` itself. |
+| `ReserveReadyBroker` | `ReserveReady` migrates due IDs and reserves one ready ID in one round trip. The poller uses it only for a concrete `*RedisBroker`. |
 
 `QueueValidator.ValidateQueue` must perform no I/O and leave backend state
 unchanged. Brokers with storage-specific naming restrictions can implement it to
@@ -133,10 +149,10 @@ Publishing and worker completion select capabilities independently:
    a shared coordinator. If present, it calls only `AtomicBackend.Enqueue`.
 2. Otherwise it saves through `ContextSaver` when available, then publishes
    through `ContextBroker` when available. Legacy methods are the fallback.
-3. Pollers use `LeaseBroker.ReserveLease` when supported and pass the complete
-   reservation to workers. Brokers that implement `ReserveReadyBroker` migrate
-   and reserve in that call. Other brokers keep the separate migration/reserve
-   path.
+3. Pollers use `LeaseBroker.ReserveLease` when the Init plan selected it, and
+   pass the complete reservation to workers. A concrete `*RedisBroker` migrates
+   and reserves with `ReserveReady`. Every other broker, including one that
+   embeds `*RedisBroker`, keeps the separate migration/reserve path.
 4. Workers use transactional `Finish` only when both the lease capability and a
    shared coordinator are available. Other workers save first, then acknowledge
    or reschedule through the appropriate lease or legacy method.

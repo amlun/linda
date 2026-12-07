@@ -31,11 +31,26 @@ func newWorker(id string, b Broker, s Saver, queue string) (*worker, error) {
 		return nil, err
 	}
 	w := &worker{process: *process, broker: b, saver: s, queue: queue}
-	if lease, ok := b.(LeaseBroker); ok {
-		w.lease = lease
+	w.applyPlan(b, s, planBroker(b))
+	return w, nil
+}
+
+func newPlannedWorker(id string, b Broker, s Saver, queue string, plan brokerPlan) (*worker, error) {
+	process, err := newProcess("worker-" + id)
+	if err != nil {
+		return nil, err
+	}
+	w := &worker{process: *process, broker: b, saver: s, queue: queue}
+	w.applyPlan(b, s, plan)
+	return w, nil
+}
+
+func (w *worker) applyPlan(b Broker, s Saver, plan brokerPlan) {
+	w.lease = plan.lease
+	w.renewer = plan.renew
+	if plan.lease != nil {
 		w.atomic = atomicBackendFor(b, s)
 	}
-	return w, nil
 }
 
 // work keeps the original ID channel entry point as a thin compatibility wrapper.
@@ -74,6 +89,10 @@ func (w *worker) processReservation(reservation Reservation) {
 		logrus.Errorf("worker rejected invalid reservation for job %q in queue %q", reservation.ID, reservation.Queue)
 		return
 	}
+	// Extend a token lease for the whole hold, including the saved-record read.
+	// Waiting until Get returns would let a slow read outlive the original lease.
+	stopRenew := w.holdLease(reservation)
+	defer stopRenew()
 	// Polling is cancelled by Quit, but active reads, handlers and result writes
 	// drain gracefully. Each driver is responsible for bounding its operations.
 	// Keep legacy Get/Put dispatch: existing savers may embed a built-in driver
@@ -100,12 +119,6 @@ func (w *worker) processReservation(reservation Reservation) {
 		w.noteExhausted(job)
 		return
 	}
-	// Extend a token lease through handler execution and result persistence.
-	// Stop renewing before the next reservation so a slow renewal cannot
-	// overlap the following job. Acknowledgment still wins if it races the
-	// last renewal: the broker rejects a superseded token.
-	stopRenew := w.holdLease(reservation)
-	defer stopRenew()
 	// A saver may return an in-memory object. Do not change its stored state
 	// before persistence succeeds.
 	copy := *job
@@ -209,23 +222,28 @@ func (w *worker) holdLease(reservation Reservation) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		timer := time.NewTimer(w.leaseRenew)
+		expires := reservation.ExpiresAt
+		timer := time.NewTimer(w.nextRenewWait(expires, false))
 		defer timer.Stop()
 		for {
 			select {
 			case <-stop:
 				return
 			case <-timer.C:
-				_, err := w.renewer.RenewLease(context.Background(), reservation, w.leaseTimeout)
-				if err != nil {
-					if errors.Is(err, ErrLeaseLost) {
-						logrus.Warnf("worker {%s} stopped renewing job %q: %v", w, reservation.ID, err)
-					} else {
-						logrus.Errorf("worker {%s} renew job %q: %v", w, reservation.ID, err)
-					}
+				renewed, err := w.renewer.RenewLease(context.Background(), reservation, w.leaseTimeout)
+				if errors.Is(err, ErrLeaseLost) {
+					logrus.Warnf("worker {%s} stopped renewing job %q: %v", w, reservation.ID, err)
 					return
 				}
-				timer.Reset(w.leaseRenew)
+				if err != nil {
+					// A pool or database blip is not loss of the lease. Keep
+					// renewing until the attempt finishes or the token is gone.
+					logrus.Errorf("worker {%s} renew job %q: %v", w, reservation.ID, err)
+				} else if !renewed.ExpiresAt.IsZero() {
+					expires = renewed.ExpiresAt
+					reservation.ExpiresAt = renewed.ExpiresAt
+				}
+				timer.Reset(w.nextRenewWait(expires, err != nil))
 			}
 		}
 	}()
@@ -234,6 +252,35 @@ func (w *worker) holdLease(reservation Reservation) func() {
 		once.Do(func() { close(stop) })
 		<-done
 	}
+}
+
+// nextRenewWait is when to extend a lease again. A zero expiry uses the
+// configured interval. Otherwise the wait is the earlier of that interval and
+// half the time still left, so a reservation that is already older than
+// LeaseRenew is extended before it expires. After a transient error the wait
+// is at least a fraction of the interval, which avoids a tight retry loop
+// when the recorded expiry is already past.
+func (w *worker) nextRenewWait(expires time.Time, afterError bool) time.Duration {
+	wait := w.leaseRenew
+	if !expires.IsZero() {
+		remaining := time.Until(expires)
+		if remaining <= 0 {
+			wait = 0
+		} else if halfway := remaining / 2; halfway < wait {
+			wait = halfway
+		}
+	}
+	floor := w.leaseRenew / 4
+	if floor < 10*time.Millisecond {
+		floor = 10 * time.Millisecond
+	}
+	if afterError && wait < floor {
+		return floor
+	}
+	if wait < time.Millisecond {
+		return 0
+	}
+	return wait
 }
 
 func (w *worker) nextRun(job *Job) error {

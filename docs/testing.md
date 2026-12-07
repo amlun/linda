@@ -120,7 +120,8 @@ deployment before making capacity decisions.
 
 `BenchmarkRedisPollCycle` compares the historical poll sequence
 (`MigrateExpiredJobs` plus `Reserve`) with `ReserveReady`, which does both in
-one script. The Linda poller uses `ReserveReady` for brokers that implement it
-and do not implement `LeaseBroker`. The workload also pushes and acknowledges
-one ID, and leaves one future delayed ID in place so migration inspects a
-sorted set. Compare `separate` and `combined` sub-benchmarks.
+one script. The Linda poller uses `ReserveReady` for a concrete Redis broker.
+Wrappers keep the separate calls so their overrides run. The workload also
+pushes and acknowledges one ID, and leaves one future delayed ID in place so
+migration inspects a sorted set. Compare `separate` and `combined`
+sub-benchmarks.

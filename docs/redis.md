@@ -109,11 +109,12 @@ Eligibility timestamps use the client clock; keep consumer clocks synchronized.
 
 `ReserveReady` performs that migration and then reserves one ready ID in a
 single round trip. It follows the same batch size, order and zero-timeout rule
-as `MigrateExpiredJobs` followed by `Reserve`. Linda's poller uses it for this
-driver and does not call the migration hook separately. Direct callers can keep
-using the separate methods. A wrong-type ready list fails before a delayed or
-reserved ID is removed. As with the original scripts, Redis does not roll back
-earlier successful calls in the same script.
+as `MigrateExpiredJobs` followed by `Reserve`. Linda's poller uses it only when
+the bound broker is a concrete `*RedisBroker`. A wrapper that embeds that type
+is polled with `MigrateExpiredJobs` and `Reserve`, so overrides of those methods
+still run. Direct callers can keep using either API. A wrong-type ready list
+fails before a delayed or reserved ID is removed. As with the original scripts,
+Redis does not roll back earlier successful calls in the same script.
 
 `QueueStats` reports logical depth with `LLEN` and `ZCOUNT` and does not change
 keys. Due delayed IDs and expired reservations count as ready. `Cancel` removes

@@ -159,6 +159,119 @@ func TestWorkerRenewsLeaseUntilAttemptFinishes(t *testing.T) {
 	}
 }
 
+func TestLeaseRenewalCoversSlowGet(t *testing.T) {
+	job := &Job{ID: "job", Queue: "jobs", Payload: Payload{Class: t.Name()}}
+	RegisterWorkers(job.Payload.Class, func(...interface{}) error { return nil })
+	started, release := make(chan struct{}), make(chan struct{})
+	saver := &blockingGetSaver{runtimeFakeSaver: newRuntimeSaver(nil, job), started: started, release: release}
+	broker := &renewRuntimeBroker{runtimeFakeBroker: newRuntimeBroker(nil)}
+	renewed := make(chan struct{})
+	broker.onRenew = func() {
+		select {
+		case <-renewed:
+		default:
+			close(renewed)
+		}
+	}
+	w, err := newWorker(t.Name(), broker, saver, "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.leaseRenew = time.Second
+	w.leaseTimeout = 2
+	reservations := make(chan Reservation, 1)
+	reservations <- Reservation{
+		ID: job.ID, Queue: "jobs", Token: "token", ExpiresAt: time.Now().Add(2 * time.Second),
+	}
+	close(reservations)
+	var monitor sync.WaitGroup
+	w.workReservations(reservations, &monitor)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("Get did not start")
+	}
+	select {
+	case <-renewed:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("slow Get reached the original lease expiry before renewal")
+	}
+	close(release)
+	waitRuntimeMonitor(t, &monitor)
+}
+
+func TestLeaseRenewalAccountsForExistingExpiry(t *testing.T) {
+	broker := &renewRuntimeBroker{runtimeFakeBroker: newRuntimeBroker(nil)}
+	w, err := newWorker(t.Name(), broker, newRuntimeSaver(nil), "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.leaseRenew = time.Second
+	w.leaseTimeout = 30
+	stop := w.holdLease(Reservation{
+		ID: "job", Queue: "jobs", Token: "token", ExpiresAt: time.Now().Add(400 * time.Millisecond),
+	})
+	defer stop()
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for broker.attempts.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("renewal waited for the full interval instead of the remaining lease")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestLeaseRenewalRetriesTransientErrors(t *testing.T) {
+	broker := &renewRuntimeBroker{runtimeFakeBroker: newRuntimeBroker(nil)}
+	broker.transientLeft.Store(2)
+	w, err := newWorker(t.Name(), broker, newRuntimeSaver(nil), "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.leaseRenew = 20 * time.Millisecond
+	w.leaseTimeout = 30
+	stop := w.holdLease(Reservation{
+		ID: "job", Queue: "jobs", Token: "token", ExpiresAt: time.Now().Add(time.Minute),
+	})
+	defer stop()
+	deadline := time.Now().Add(time.Second)
+	for broker.renewals.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("renewal stopped after transient errors: attempts=%d", broker.attempts.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if broker.attempts.Load() < 3 {
+		t.Fatalf("attempts = %d; want the two failures and a later success", broker.attempts.Load())
+	}
+}
+
+func TestRenewWaitUsesEarlierExpiry(t *testing.T) {
+	w := &worker{leaseRenew: time.Second}
+	if got := w.nextRenewWait(time.Time{}, false); got != time.Second {
+		t.Fatalf("unset expiry wait = %s", got)
+	}
+	got := w.nextRenewWait(time.Now().Add(400*time.Millisecond), false)
+	if got < 150*time.Millisecond || got > 250*time.Millisecond {
+		t.Fatalf("halfway wait = %s", got)
+	}
+	if got := w.nextRenewWait(time.Now().Add(-time.Second), true); got < 10*time.Millisecond {
+		t.Fatalf("error retry wait = %s", got)
+	}
+}
+
+type blockingGetSaver struct {
+	*runtimeFakeSaver
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingGetSaver) Get(id string) (*Job, error) {
+	close(s.started)
+	<-s.release
+	return s.runtimeFakeSaver.Get(id)
+}
+
 func TestLeaseRenewalStopsAfterLostLease(t *testing.T) {
 	broker := &renewRuntimeBroker{runtimeFakeBroker: newRuntimeBroker(nil), fail: true}
 	w, err := newWorker(t.Name(), broker, newRuntimeSaver(nil), "jobs")
@@ -186,7 +299,7 @@ func TestLeaseRenewalStopsAfterLostLease(t *testing.T) {
 	}
 }
 
-func TestPollerPrefersReserveReadyOverSeparateMigration(t *testing.T) {
+func TestPollerDoesNotInheritReserveReadyFromAWrapper(t *testing.T) {
 	broker := &readyPollBroker{runtimeFakeBroker: newRuntimeBroker(nil, "job")}
 	quit := make(chan struct{})
 	p, err := newPoller(broker, quit)
@@ -202,11 +315,11 @@ func TestPollerPrefersReserveReadyOverSeparateMigration(t *testing.T) {
 			t.Fatalf("reservation = %+v", got)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for ReserveReady")
+		t.Fatal("timed out waiting for Reserve")
 	}
 	close(quit)
 	waitRuntimeMonitor(t, &monitor)
-	if broker.readyCalls.Load() == 0 || broker.migrateCalls.Load() != 0 {
+	if broker.readyCalls.Load() != 0 || broker.migrateCalls.Load() == 0 {
 		t.Fatalf("ready=%d migrate=%d", broker.readyCalls.Load(), broker.migrateCalls.Load())
 	}
 }
@@ -249,10 +362,12 @@ func TestPollerLeasePathIgnoresReserveReady(t *testing.T) {
 
 type renewRuntimeBroker struct {
 	*runtimeFakeBroker
-	renewals     atomic.Int32
-	attempts     atomic.Int32
-	renewTimeout atomic.Int64
-	fail         bool
+	renewals      atomic.Int32
+	attempts      atomic.Int32
+	renewTimeout  atomic.Int64
+	transientLeft atomic.Int32
+	fail          bool
+	onRenew       func()
 }
 
 func (b *renewRuntimeBroker) ReserveLease(context.Context, string, int64) (Reservation, error) {
@@ -273,8 +388,15 @@ func (b *renewRuntimeBroker) ReleaseLease(_ context.Context, reservation Reserva
 
 func (b *renewRuntimeBroker) RenewLease(_ context.Context, reservation Reservation, timeout int64) (Reservation, error) {
 	b.attempts.Add(1)
+	if b.onRenew != nil {
+		b.onRenew()
+	}
 	if b.fail {
 		return Reservation{}, ErrLeaseLost
+	}
+	if b.transientLeft.Load() > 0 {
+		b.transientLeft.Add(-1)
+		return Reservation{}, errors.New("temporary broker error")
 	}
 	b.renewals.Add(1)
 	b.renewTimeout.Store(timeout)

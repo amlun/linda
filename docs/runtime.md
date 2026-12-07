@@ -141,13 +141,19 @@ A reservation lifetime does not terminate a handler. Choose it above the
 expected total delivery duration, including result persistence. Actual execution
 time also depends on polling, worker availability and backend latency.
 
-`LeaseRenew` extends a live token lease while the worker holds the reservation,
-including handler execution and saving the result. Each renewal requests a new
-lease of `Timeout` seconds and keeps the same token. Renewal stops when the
-attempt finishes or the broker returns `ErrLeaseLost`. A lost lease does not
-cancel the handler: delivery stays at least once. Redis brokers do not implement
-`LeaseRenewer`; `Init` fails if `LeaseRenew` is set for them instead of ignoring
-the setting. The default remains a fixed lease.
+`LeaseRenew` extends a live token lease for the whole time the worker holds it:
+reading the saved record, running the handler, and saving the result. The first
+renewal is scheduled for the earlier of `LeaseRenew` and half the time remaining
+until `ExpiresAt`, so a reservation that is already partly consumed is extended
+before it expires. Later renewals use the expiry returned by the broker. Each
+renewal requests a new lease of `Timeout` seconds and keeps the same token.
+Renewal stops when the attempt finishes or the broker returns `ErrLeaseLost`.
+Any other error is logged and retried until one of those happens. A lost lease
+does not cancel the handler: delivery stays at least once. `Init` enables this
+only for a concrete PostgreSQL broker or a broker that implements `LeaseRenewer`
+itself. Embedding `*PostgresBroker` does not inherit renewal, and a Redis broker
+cannot renew; `Init` rejects the interval in both cases. The default remains a
+fixed lease.
 
 ## Scheduling and saved state
 
@@ -157,7 +163,7 @@ and applies this rule:
 
 | Consecutive failures | Result |
 | --- | --- |
-| Below `Retry` | Schedule another attempt after 300 seconds. |
+| Below `Retry` | Schedule another attempt after `RetryDelay`, or after 300 seconds when that delay is zero. |
 | At or above `Retry` | Acknowledge the job and retain its final state. |
 
 `Retry: 3` allows three failed attempts in total. `Retry: 0` and `Retry: 1` stop
@@ -236,10 +242,15 @@ Legacy polling calls retain their driver's timeout behavior. An undelivered
 reservation is left for expiry recovery. Active handlers must return for
 shutdown to finish; Linda does not forcibly interrupt them.
 
-After shutdown, initialize a new runtime with open drivers. Calling `Init` while
-already initialized keeps the existing configuration and drivers. For a shared
-PostgreSQL store, the application closes the store after `Run` returns; runtime
-shutdown detaches its views without closing the store's shared pool.
+`Init` binds one broker, one saver and the dispatch plan for that pair. The plan
+records whether this exact value is a concrete Redis or PostgreSQL driver, or a
+broker that declares lease and renewal methods itself. Wrappers that only embed
+a built-in driver stay on `Reserve`, `MigrateExpiredJobs`, `Delete` and `Release`,
+so their overrides run. A second `Init` while that runtime exists keeps the
+original broker, saver, configuration and plan. After shutdown, initialize again
+with open drivers. For a shared PostgreSQL store, the application closes the
+store after `Run` returns; runtime shutdown detaches its views without closing
+the store's shared pool.
 
 ## Delivery and recovery
 
