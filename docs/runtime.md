@@ -15,10 +15,13 @@ saves first and publishes second.
 
 Before writing, `Enqueue` validates the job, nonempty routing fields, valid UTF-8
 without NUL, nonnegative `Retry`, and nonnegative delay/period values that fit a
-`time.Duration`. Payload arguments must be JSON-serializable for the built-in
-savers. Use a new ID for each logical job; avoid republishing an ID while it is
-pending or running. With independent pairs, the built-in savers upsert existing
-records; a later publish failure does not undo a payload or state replacement.
+`time.Duration`. It also applies the broker's optional `QueueValidator` before any
+write. Redis brokers reject queue names ending in `:reserved` or `:delayed`; see
+[Redis queue naming](redis.md#queue-and-persistence-model). Payload arguments must
+be JSON-serializable for the built-in savers. Use a new ID for each logical job;
+avoid republishing an ID while it is pending or running. With independent pairs,
+the built-in savers upsert existing records; a later publish failure does not undo
+a payload or state replacement.
 
 The `ctx` argument applies to storage and publishing. It does not become the
 handler's execution context. Cancellation interrupts context-aware operations;
@@ -120,7 +123,7 @@ includes publishing, optional migration and shutdown in a single program.
 
 | Field | Unit | Requirement and effect |
 | --- | --- | --- |
-| `Queue` | String | Required and nonblank; one queue per runtime. |
+| `Queue` | String | Required and nonblank; one queue per runtime. `Init` also checks the broker's optional naming rules. |
 | `Timeout` | Seconds | Positive reservation lifetime, including time waiting for a worker, handler execution and result persistence. |
 | `Interval` | `time.Duration` | Positive pause after an empty or unsuccessful poll. Backlogged queues are consumed continuously. |
 | `PollerNum` | Count | Zero defaults to one; negative values are rejected. |

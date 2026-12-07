@@ -155,6 +155,10 @@ without a queue entry. Shared PostgreSQL operations commit both changes together
 and reject stale completion attempts. See [delivery and recovery](docs/runtime.md#delivery-and-recovery)
 for failure boundaries and retry guidance.
 
+Redis broker queue names must not end in `:reserved` or `:delayed`. `Init` and
+`Enqueue` reject these names before taking ownership or writing job data. See
+[Redis queue naming](docs/redis.md#queue-and-persistence-model).
+
 ## Job behavior
 
 | Setting | Behavior |

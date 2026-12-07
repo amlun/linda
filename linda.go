@@ -48,6 +48,9 @@ func Init(c Config, b Broker, s Saver) error {
 	if isNilDriver(s) {
 		return errors.New("linda saver must not be nil")
 	}
+	if err := validateBrokerQueue(b, c.Queue); err != nil {
+		return err
+	}
 
 	for {
 		initMutex.Lock()

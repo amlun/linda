@@ -14,7 +14,8 @@ import (
 // before publishing; a publishing failure leaves the saved job available for
 // inspection or retry and never deletes a possibly preexisting record. Job IDs
 // and queue names must be valid UTF-8 without NUL; delay and period seconds must
-// fit a time.Duration so the helper can safely serve mixed backends.
+// fit a time.Duration so the helper can safely serve mixed backends. A broker's
+// optional QueueValidator is checked before any job data is written.
 //
 // Context-aware operations are preferred. Cancellation cannot interrupt a legacy
 // driver call, but prevents subsequent operations once that call returns.
@@ -51,6 +52,9 @@ func Enqueue(ctx context.Context, broker Broker, saver Saver, job *Job, delay in
 	}
 	if delay < 0 || delay > maxSeconds || delay > math.MaxInt64-time.Now().Unix() {
 		return errors.New("linda enqueue delay must be nonnegative and fit a time.Duration and UNIX timestamp")
+	}
+	if err := validateBrokerQueue(broker, job.Queue); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err

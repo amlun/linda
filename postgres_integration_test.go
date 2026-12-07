@@ -113,8 +113,17 @@ func TestPostgresIntegrationFactories(t *testing.T) {
 }
 
 func TestPostgresIntegrationRuntime(t *testing.T) {
-	for _, mode := range []string{"shared-postgres", "postgres-broker-redis-saver", "redis-broker-postgres-saver"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct{ mode, suffix string }{
+		{"shared-postgres", ""},
+		{"postgres-broker-redis-saver", ""},
+		{"redis-broker-postgres-saver", ""},
+		{"shared-postgres", ":reserved"},
+		{"shared-postgres", ":delayed"},
+		{"postgres-broker-redis-saver", ":reserved"},
+		{"postgres-broker-redis-saver", ":delayed"},
+	} {
+		t.Run(tc.mode+tc.suffix, func(t *testing.T) {
+			mode := tc.mode
 			store, _ := newPostgresIntegrationStore(t)
 			var b Broker = store.Broker()
 			var s Saver = store.Saver()
@@ -136,7 +145,7 @@ func TestPostgresIntegrationRuntime(t *testing.T) {
 			if mode == "shared-postgres" && b.(AtomicBroker).AtomicWith(s) == nil {
 				t.Fatal("shared views did not select transactional storage")
 			}
-			queue := fmt.Sprintf("runtime-%d", time.Now().UnixNano())
+			queue := fmt.Sprintf("runtime-%d", time.Now().UnixNano()) + tc.suffix
 			job := &Job{
 				ID: queue + "-job", Queue: queue, Retry: 3, CreatedAt: time.Now(),
 				Payload: Payload{Class: queue, Args: []interface{}{"hello", float64(42)}},

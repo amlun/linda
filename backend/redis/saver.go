@@ -157,8 +157,13 @@ func validateRedisJob(job *backend.Job) error {
 	if job == nil {
 		return errors.New("redis job must not be nil")
 	}
-	if err := validateRedisJobID(job.Queue, job.ID); err != nil {
-		return err
+	// Saver keys depend only on the job ID. Broker-specific queue suffix rules
+	// must not restrict jobs consumed by another backend, such as PostgreSQL.
+	if job.Queue == "" {
+		return errors.New("redis queue must not be empty")
+	}
+	if job.ID == "" {
+		return errors.New("redis job ID must not be empty")
 	}
 	// JSON replaces invalid UTF-8, which would change routing fields while
 	// leaving the Redis key or broker queue under the original bytes.

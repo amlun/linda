@@ -78,6 +78,24 @@ Redis keys retain their original formats:
 | Delayed IDs | `queue:<queue>:delayed` | Sorted set; score is next eligible time. |
 | Saved job | `linda:job:<id>:info` | String containing the complete JSON record. |
 
+Queue names must be nonempty and must not end with the exact lowercase suffixes
+`:reserved` or `:delayed`. For example, the ready list for `emails:reserved` would
+share `queue:emails:reserved` with the reserved sorted set for `emails`, causing
+Redis `WRONGTYPE` errors. Colons elsewhere remain supported, including
+`emails:priority` and `emails:reserved:priority`.
+
+`Broker.ValidateQueue` checks these rules without connecting. `Init` checks them
+before taking ownership of drivers, and `Enqueue` checks them before saving or
+publishing, including with a non-Redis saver. Direct broker operations also reject
+invalid names before contacting Redis; `MigrateExpiredJobs` logs the validation
+error and returns because its legacy signature has no error result.
+
+These suffix rules apply to the Redis broker. A Redis saver paired with a
+PostgreSQL broker can still store jobs whose queue names end in either suffix.
+Existing keys keep their formats. If an existing queue uses a conflicting name,
+move its pending jobs to a nonconflicting queue and update their saved `Job.Queue`
+values before upgrading; the driver does not rename or delete existing keys.
+
 `Push` appends an ID to the ready list; `Later` adds a delayed ID. `Reserve` pops
 the next ready ID and, for a positive timeout, records its reservation.
 `Reserve(queue, 0)` consumes a ready ID without creating a reservation. Empty

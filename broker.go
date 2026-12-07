@@ -75,6 +75,13 @@ func NewBroker(rawURL string) (Broker, error) {
 	return b, nil
 }
 
+func validateBrokerQueue(b Broker, queue string) error {
+	if validator, ok := b.(QueueValidator); ok {
+		return validator.ValidateQueue(queue)
+	}
+	return nil
+}
+
 func connectionTimeout(u *neturl.URL) (time.Duration, error) {
 	return driverutil.ConnectionTimeout(u)
 }

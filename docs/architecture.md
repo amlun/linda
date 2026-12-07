@@ -71,6 +71,10 @@ atomic coordinator if that coordinator preserves the wrapper's persistence
 semantics as well as sharing the transaction resource. Matching URLs or promoted
 methods alone do not establish a safe transactional pair.
 
+A broker wrapper that changes queue naming must also override `ValidateQueue` if
+it inherits that method. Linda uses this optional capability before initialization
+or publishing, so its rules must match the wrapper's actual routing behavior.
+
 ## Adding a driver
 
 1. Add a package under `backend/<driver>` and import `backend` for the shared types.
@@ -86,10 +90,17 @@ methods alone do not establish a safe transactional pair.
 
 | Capability | Runtime behavior |
 | --- | --- |
+| `QueueValidator` | `Init` and `Enqueue` check backend-specific queue names before taking ownership or writing data. |
 | `ContextSaver` | `Enqueue` uses cancellable saves; explicit callers can also read/write with context. |
 | `ContextBroker` | `Enqueue` uses cancellable publish operations. |
 | `LeaseBroker` | Pollers forward full reservations; workers acknowledge/release using the token. |
 | `AtomicBroker` | A coordinator returned by `AtomicWith(saver)` provides transactional enqueue and finish. |
+
+`QueueValidator.ValidateQueue` must perform no I/O and leave backend state
+unchanged. Brokers with storage-specific naming restrictions can implement it to
+reject invalid requests before a saver is called. Redis reserves the `:reserved`
+and `:delayed` suffixes; these restrictions do not apply to independent savers.
+Drivers must also validate their direct operations.
 
 `LeaseBroker.ReserveLease` must handle delayed readiness and expired leases itself;
 Linda skips the legacy `MigrateExpiredJobs` hook for this capability. A successful

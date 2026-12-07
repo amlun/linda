@@ -29,6 +29,13 @@ type Broker interface {
 	Later(queue, id string, delay int64) error
 }
 
+// QueueValidator is an optional Broker capability for backend-specific queue
+// naming rules. Validation must not perform I/O or change backend state. Linda
+// calls it during Init and Enqueue before taking ownership or writing job data.
+type QueueValidator interface {
+	ValidateQueue(queue string) error
+}
+
 // Saver persists job definitions and execution state. Implementations must
 // support concurrent calls. Completed records remain until explicitly deleted.
 type Saver interface {

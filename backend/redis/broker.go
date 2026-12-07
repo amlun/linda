@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +22,8 @@ const (
 	DelayedQueueName = "queue:%s:delayed"
 )
 
-// Broker is a broker driver backed by Redis.
+// Broker is a broker driver backed by Redis. Queue names must not end in
+// ":reserved" or ":delayed", which are reserved for internal sorted-set keys.
 type Broker struct {
 	mu   sync.RWMutex
 	url  string
@@ -208,9 +210,19 @@ func (r *Broker) LaterContext(ctx context.Context, queue, id string, delay int64
 	return err
 }
 
+// ValidateQueue checks naming rules without connecting to Redis. A ready queue
+// ending in an internal suffix would alias another queue's reserved or delayed
+// sorted set. Linda calls this before Init or Enqueue can take effect.
+func (*Broker) ValidateQueue(queue string) error {
+	return validateRedisQueue(queue)
+}
+
 func validateRedisQueue(queue string) error {
 	if queue == "" {
 		return errors.New("redis queue must not be empty")
+	}
+	if strings.HasSuffix(queue, ":reserved") || strings.HasSuffix(queue, ":delayed") {
+		return fmt.Errorf("redis queue %q must not end with :reserved or :delayed", queue)
 	}
 	return nil
 }
