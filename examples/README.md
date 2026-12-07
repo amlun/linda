@@ -5,15 +5,18 @@
 ![A PostgreSQL job](videos/postgres.gif)
 
 Run these from a repository checkout. Redis examples expect Redis at
-`localhost:6379` unless `LINDA_REDIS_URL` is set. The PostgreSQL example reads
-`LINDA_POSTGRES_URL` and does not create tables unless `-migrate` is passed.
+`localhost:6379` unless `LINDA_REDIS_URL` is set. The PostgreSQL and mixed
+examples read `LINDA_POSTGRES_URL` and do not create tables unless `-migrate`
+is passed. `postgres` uses one shared store. `mixed` keeps the Redis broker
+and the PostgreSQL saver independent.
 
 | Program | What it does |
 | --- | --- |
 | [`redis`](redis/main.go) | Publishes one job, prints `hello Linda`, and exits. |
 | [`delayed`](delayed/main.go) | Publishes a job with a two-second delay, then prints it. |
 | [`retry`](retry/main.go) | Fails the first attempt and succeeds one second later. `RetryDelay` overrides the 300 second default. |
-| [`postgres`](postgres/main.go) | Same flow as [`example/postgres`](../example/postgres/main.go) against `LINDA_POSTGRES_URL`. |
+| [`postgres`](postgres/main.go) | One `NewPostgres` store, so enqueue and completion commit the saved job and the queue ID together. [`example/postgres`](../example/postgres/main.go) is the same transactional flow. |
+| [`mixed`](mixed/main.go) | Redis broker and PostgreSQL saver from separate `NewBroker` and `NewSaver` calls. The save and the publish do not share a transaction. |
 
 `example/postgres`, `example/print_args`, and `example/push_jobs` remain
 supported. The programs under `examples/` use `Enqueue` and exit on their own.

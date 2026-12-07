@@ -1,3 +1,6 @@
+// Command postgres publishes one job through one PostgreSQL store so the saved
+// record and the queue ID commit together, then prints its arguments and exits.
+// examples/postgres is the same transactional program.
 package main
 
 import (

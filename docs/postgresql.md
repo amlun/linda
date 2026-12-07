@@ -6,10 +6,49 @@ Linda includes PostgreSQL broker and saver drivers built on pgx. The drivers use
 short database transactions; a handler runs after the reservation transaction has
 ended. The configured CI matrix includes PostgreSQL 16 and 18.
 
+## Same constructors as Redis
+
+`NewBroker` and `NewSaver` accept `postgres://` and `postgresql://` as well as
+`redis://` and `rediss://`. Pass the results to `Enqueue` and `Init` exactly as
+in the Redis quick start. Each call opens a pool of its own, including two calls
+with the same URL. Saving and publishing stay separate operations, and so do
+saving a result and acknowledging or rescheduling it.
+
+```go
+func connect(brokerURL, saverURL string) (linda.Broker, linda.Saver, error) {
+	b, err := linda.NewBroker(brokerURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, err := linda.NewSaver(saverURL)
+	if err != nil {
+		b.Close()
+		return nil, nil, err
+	}
+	return b, s, nil
+}
+```
+
+`brokerURL` and `saverURL` may be different schemes. A Redis broker with a
+PostgreSQL saver, or a PostgreSQL broker with a Redis saver, is a normal pair.
+[`examples/mixed`](../examples/mixed/main.go) runs the first of those. There is
+no transaction across the two stores. A publish failure can leave a saved job
+with no queue entry. A failed acknowledgement can leave the updated saver record
+while the ID is still queued. Handlers stay idempotent. Acknowledgment
+protection follows the broker.
+
+Call `Migrate` on a standalone PostgreSQL broker or saver before the first
+storage operation. Constructors do not create tables.
+
 ## Shared store
 
-Use one store when the broker and saver should commit together. This function
-publishes one job, processes it and drains before returning. It uses `context`,
+Use one store when both the broker and the saver are PostgreSQL and the saved
+record and the queue ID should commit together. Independent PostgreSQL drivers
+already provide lease-fenced acknowledgement; the shared store adds the
+cross-record transaction. It is the wrong tool for a Redis broker or a Redis
+saver, because those writes cannot join the PostgreSQL transaction.
+
+This function publishes one job, processes it and drains before returning. It uses `context`,
 `fmt`, `time` and the root `linda` package:
 
 ```go

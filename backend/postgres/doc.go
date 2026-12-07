@@ -16,4 +16,9 @@
 // provide strict FIFO ordering. Use the lease methods, or Store.Finish, to prevent
 // expired workers from acknowledging a later delivery. Legacy Delete and Release
 // identify reservations by job ID alone and provide weaker protection.
+//
+// Pairing either driver with Redis, or opening the broker and saver through
+// separate Connect or factory calls, keeps the saved job and the queue ID in
+// different operations. Only two views of one Store commit them together, and
+// that transaction still excludes handler side effects.
 package postgres

@@ -1,5 +1,8 @@
-// Command postgres publishes one job to PostgreSQL, prints its arguments and exits.
-// example/postgres remains a supported entry point for the same flow.
+// Command postgres publishes one job through a single PostgreSQL store, prints its
+// arguments, and exits. NewPostgres is what makes Enqueue and completion commit
+// the saved job and the queue ID together. example/postgres remains a supported
+// entry point for that same transactional flow. A Redis broker, or two independent
+// PostgreSQL connections, cannot use it; see examples/mixed.
 //
 //	LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disable' \
 //	  go run ./examples/postgres -migrate

@@ -115,9 +115,22 @@ func run() error {
 }
 ```
 
-For PostgreSQL, obtain the broker and saver from one `NewPostgres` store to enable
-transactional completion. The [PostgreSQL example](../example/postgres/main.go)
-includes publishing, optional migration and shutdown in a single program.
+`NewBroker` and `NewSaver` also accept `postgres://` and `postgresql://`. Each
+call opens its own pool, so the same URL twice, or a Redis URL paired with a
+PostgreSQL URL, stays two independent drivers. `Enqueue` saves and then publishes.
+Workers save and then acknowledge or reschedule. That is the right construction
+for Redis/Redis and for mixed pairs. [`examples/mixed`](../examples/mixed/main.go)
+publishes through a Redis broker and a PostgreSQL saver.
+
+Use `NewPostgres` only when both sides are PostgreSQL and the saved job and the
+queue ID should commit together. Pass `store.Broker()` and `store.Saver()` from
+that one store to `Enqueue` and `Init`, and close the store after `Run` returns.
+[`examples/postgres`](../examples/postgres/main.go) and
+[`example/postgres`](../example/postgres/main.go) take that path: a failed publish
+does not leave a saved job without a queue entry, and a failed completion does
+not leave a new saved state beside a still-queued ID. The transaction still
+covers only Linda's tables. Handler side effects stay the application's concern,
+and handlers remain idempotent. See [when to share a store](postgresql.md#same-constructors-as-redis).
 
 ### Configuration
 
@@ -270,9 +283,14 @@ those effects.
 | PostgreSQL completion has an expired or replaced token | `ErrLeaseLost`; transactional `Finish` changes neither saved state nor queue state. |
 | A transaction's `COMMIT` response is lost | The outcome may be unknown. Inspect saved data and queue/lease state before retrying. |
 
-A shared store cannot join an application's independently opened SQL transaction.
-Its atomic operations cover Linda's own job and queue tables. If a handler changes
-other systems, coordinate their delivery and idempotence in the application.
+Redis/Redis and mixed Redis/PostgreSQL pairs always take the independent rows
+above. Only views from one `NewPostgres` store take the shared-store rows.
+Acknowledgment protection still follows the broker: a Redis broker deletes by
+job ID, and a PostgreSQL broker checks a live lease token even when its saver is
+Redis. A shared store cannot join an application's independently opened SQL
+transaction. Its atomic operations cover Linda's own job and queue tables. If a
+handler changes other systems, coordinate their delivery and idempotence in the
+application.
 
 ### Error matching
 
