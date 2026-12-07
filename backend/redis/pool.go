@@ -92,7 +92,7 @@ func newRedisDialer(rawURL string, timeout time.Duration, options ...redis.DialO
 		}
 		dialOptions = append(dialOptions, options...)
 		dialOptions = append(dialOptions, redis.DialContextFunc(func(_ context.Context, network, address string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, address)
+			conn, err := dialer.DialContext(redisIOContext{ctx}, network, address)
 			if err != nil {
 				return nil, err
 			}
@@ -102,8 +102,8 @@ func newRedisDialer(rawURL string, timeout time.Duration, options ...redis.DialO
 			return conn, nil
 		}))
 		// Redigo's AUTH and SELECT commands need the same deadline adaptation
-		// as regular commands. TCP dialing and cancellation above retain ctx.
-		conn, err := redis.DialURLContext(redisCommandContext{ctx}, rawURL, dialOptions...)
+		// as TCP dialing and regular commands. Cancellation still observes ctx.
+		conn, err := redis.DialURLContext(redisIOContext{ctx}, rawURL, dialOptions...)
 		if stop != nil {
 			stop()
 		}
@@ -117,13 +117,13 @@ func newRedisDialer(rawURL string, timeout time.Duration, options ...redis.DialO
 	}
 }
 
-// Redigo races a socket deadline copied from ctx against ctx.Done. The socket
-// can time out before ctx.Err is set, turning a caller deadline into a net.Error.
-// Let Done cancel commands instead; configured network timeouts still apply.
-// TCP dialing and pool acquisition continue to use the original context.
-type redisCommandContext struct{ context.Context }
+// Redigo and net.Dialer copy ctx.Deadline to socket deadlines, which can expire
+// before ctx.Err is set and turn a caller deadline into a network timeout.
+// Let Done cancel I/O instead; configured network timeouts still apply.
+// Err and Value retain the caller's semantics, as does pool acquisition.
+type redisIOContext struct{ context.Context }
 
-func (redisCommandContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (redisIOContext) Deadline() (time.Time, bool) { return time.Time{}, false }
 
 func doRedisContext(conn redis.Conn, ctx context.Context, command string, args ...interface{}) (interface{}, error) {
 	if ctx == nil {
@@ -132,7 +132,7 @@ func doRedisContext(conn redis.Conn, ctx context.Context, command string, args .
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return redis.DoContext(conn, redisCommandContext{ctx}, command, args...)
+	return redis.DoContext(conn, redisIOContext{ctx}, command, args...)
 }
 
 func getRedisConnection(pool *redis.Pool) (redis.Conn, error) {
