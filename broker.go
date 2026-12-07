@@ -2,34 +2,28 @@ package linda
 
 import (
 	"errors"
-	"fmt"
 	neturl "net/url"
 	"reflect"
-	"strconv"
 	"sync"
 	"time"
+
+	"github.com/amlun/linda/backend"
+	"github.com/amlun/linda/internal/driverutil"
 )
 
 var UnknownBroker = errors.New("unknown broker scheme")
 
 // Broker transports jobs between ready, reserved, and delayed queues.
 // Implementations must support concurrent calls from pollers and workers.
-type Broker interface {
-	Connect(rawURL string, timeout time.Duration) error
-	Close() error
-	MigrateExpiredJobs(queue string)
-	Reserve(queue string, timeout int64) (string, error)
-	Delete(queue, id string) error
-	Release(queue, id string, delay int64) error
-	Push(queue, id string) error
-	Later(queue, id string, delay int64) error
-}
+type Broker = backend.Broker
 
 var (
 	brokerMutex     sync.RWMutex
 	brokerFactories = map[string]func() Broker{
-		"redis":  func() Broker { return &RedisBroker{} },
-		"rediss": func() Broker { return &RedisBroker{} },
+		"redis":      func() Broker { return &RedisBroker{} },
+		"rediss":     func() Broker { return &RedisBroker{} },
+		"postgres":   func() Broker { return &PostgresBroker{} },
+		"postgresql": func() Broker { return &PostgresBroker{} },
 	}
 )
 
@@ -82,22 +76,7 @@ func NewBroker(rawURL string) (Broker, error) {
 }
 
 func connectionTimeout(u *neturl.URL) (time.Duration, error) {
-	query, err := neturl.ParseQuery(u.RawQuery)
-	if err != nil {
-		return 0, fmt.Errorf("invalid connection query: %w", err)
-	}
-	values, ok := query["timeout"]
-	if !ok {
-		return time.Second, nil
-	}
-	if len(values) != 1 {
-		return 0, errors.New("timeout must be specified once")
-	}
-	milliseconds, err := strconv.ParseInt(values[0], 10, 64)
-	if err != nil || milliseconds <= 0 || milliseconds > int64((1<<63-1)/time.Millisecond) {
-		return 0, errors.New("timeout must be a positive number of milliseconds within time.Duration range")
-	}
-	return time.Duration(milliseconds) * time.Millisecond, nil
+	return driverutil.ConnectionTimeout(u)
 }
 
 func isNilDriver(driver interface{}) bool {

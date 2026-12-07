@@ -1,7 +1,8 @@
-package linda
+package redis
 
 import (
 	"fmt"
+	"github.com/amlun/linda/backend"
 	"os"
 	"strings"
 	"testing"
@@ -23,9 +24,9 @@ func runRedisBenchmarks(b *testing.B, run func(*testing.B, string, *miniredis.Mi
 	}
 }
 
-func benchmarkRedisBroker(b *testing.B, rawURL string) (*RedisBroker, string) {
+func benchmarkRedisBroker(b *testing.B, rawURL string) (*Broker, string) {
 	b.Helper()
-	broker := &RedisBroker{}
+	broker := &Broker{}
 	if err := broker.Connect(rawURL, time.Second); err != nil {
 		b.Fatal(err)
 	}
@@ -80,12 +81,12 @@ func BenchmarkRedisBrokerPushReserveDelete(b *testing.B) {
 
 func BenchmarkRedisSaverPutGet(b *testing.B) {
 	runRedisBenchmarks(b, func(b *testing.B, rawURL string, server *miniredis.Miniredis) {
-		saver := &RedisSaver{}
+		saver := &Saver{}
 		if err := saver.Connect(rawURL, time.Second); err != nil {
 			b.Fatal(err)
 		}
 		id := fmt.Sprintf("linda-benchmark-saver-%d", time.Now().UnixNano())
-		job := &Job{ID: id, Queue: "benchmark", Payload: Payload{Class: "process", Args: []interface{}{strings.Repeat("payload", 32)}}}
+		job := &backend.Job{ID: id, Queue: "benchmark", Payload: backend.Payload{Class: "process", Args: []interface{}{strings.Repeat("payload", 32)}}}
 		b.Cleanup(func() { saver.Delete(id); saver.Close() })
 		workload := func() {
 			if err := saver.Put(job); err != nil {

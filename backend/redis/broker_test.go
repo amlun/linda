@@ -1,4 +1,4 @@
-package linda
+package redis
 
 import (
 	"errors"
@@ -11,7 +11,7 @@ import (
 )
 
 func TestRedisBrokerCloseAndUnconnected(t *testing.T) {
-	for _, broker := range []*RedisBroker{nil, {}} {
+	for _, broker := range []*Broker{nil, {}} {
 		for i := 0; i < 2; i++ {
 			if err := broker.Close(); err != nil {
 				t.Fatal(err)
@@ -30,7 +30,7 @@ func TestRedisBrokerCloseAndUnconnected(t *testing.T) {
 		}
 		broker.MigrateExpiredJobs("queue") // No error return; must not panic.
 	}
-	var broker *RedisBroker
+	var broker *Broker
 	if err := broker.Connect("redis://localhost", time.Second); err == nil {
 		t.Fatal("nil broker Connect succeeded")
 	}

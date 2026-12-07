@@ -1,8 +1,9 @@
-package linda
+package redis
 
 import (
 	"errors"
 	"fmt"
+	"github.com/amlun/linda/backend"
 	"math"
 	"reflect"
 	"strings"
@@ -12,18 +13,18 @@ import (
 	"github.com/gomodule/redigo/redis"
 )
 
-func redisTestJob() *Job {
-	return &Job{
+func redisTestJob() *backend.Job {
+	return &backend.Job{
 		ID:        "job-1",
 		Queue:     "emails",
 		Period:    60,
 		Retry:     3,
 		CreatedAt: time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC),
-		Payload: Payload{
+		Payload: backend.Payload{
 			Class: "send-email",
 			Args:  []interface{}{"hello", float64(42), true, map[string]interface{}{"recipient": "user@example.test"}},
 		},
-		State: State{RunTimes: 2, LastRunAt: time.Date(2025, time.January, 2, 4, 0, 0, 0, time.UTC), Retries: 1},
+		State: backend.State{RunTimes: 2, LastRunAt: time.Date(2025, time.January, 2, 4, 0, 0, 0, time.UTC), Retries: 1},
 	}
 }
 
@@ -76,7 +77,7 @@ func TestRedisSaverUnicodeRoutingFieldsRoundTrip(t *testing.T) {
 }
 
 func TestRedisSaverCloseAndUnconnected(t *testing.T) {
-	for _, saver := range []*RedisSaver{nil, {}} {
+	for _, saver := range []*Saver{nil, {}} {
 		for i := 0; i < 2; i++ {
 			if err := saver.Close(); err != nil {
 				t.Fatal(err)
@@ -92,7 +93,7 @@ func TestRedisSaverCloseAndUnconnected(t *testing.T) {
 			}
 		}
 	}
-	var saver *RedisSaver
+	var saver *Saver
 	if err := saver.Connect("redis://localhost", time.Second); err == nil {
 		t.Fatal("nil saver Connect succeeded")
 	}
@@ -109,18 +110,18 @@ func TestRedisSaverInvalidJobs(t *testing.T) {
 	saver, server := newRedisTestSaver(t)
 	for _, tc := range []struct {
 		name string
-		job  *Job
+		job  *backend.Job
 	}{
 		{"nil", nil},
-		{"empty_id", &Job{Queue: "queue"}},
-		{"empty_queue", &Job{ID: "id"}},
-		{"invalid_utf8_id", &Job{ID: "id-\xff", Queue: "queue"}},
-		{"invalid_utf8_queue", &Job{ID: "id", Queue: "queue-\xff"}},
-		{"negative_period", &Job{ID: "id", Queue: "queue", Period: -1}},
-		{"negative_retry", &Job{ID: "id", Queue: "queue", Retry: -1}},
-		{"unsupported_argument", &Job{ID: "id", Queue: "queue", Payload: Payload{Args: []interface{}{func() {}}}}},
-		{"invalid_number", &Job{ID: "id", Queue: "queue", Payload: Payload{Args: []interface{}{math.NaN()}}}},
-		{"invalid_time", &Job{ID: "id", Queue: "queue", CreatedAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}},
+		{"empty_id", &backend.Job{Queue: "queue"}},
+		{"empty_queue", &backend.Job{ID: "id"}},
+		{"invalid_utf8_id", &backend.Job{ID: "id-\xff", Queue: "queue"}},
+		{"invalid_utf8_queue", &backend.Job{ID: "id", Queue: "queue-\xff"}},
+		{"negative_period", &backend.Job{ID: "id", Queue: "queue", Period: -1}},
+		{"negative_retry", &backend.Job{ID: "id", Queue: "queue", Retry: -1}},
+		{"unsupported_argument", &backend.Job{ID: "id", Queue: "queue", Payload: backend.Payload{Args: []interface{}{func() {}}}}},
+		{"invalid_number", &backend.Job{ID: "id", Queue: "queue", Payload: backend.Payload{Args: []interface{}{math.NaN()}}}},
+		{"invalid_time", &backend.Job{ID: "id", Queue: "queue", CreatedAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := server.CommandCount()

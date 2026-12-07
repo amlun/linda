@@ -174,16 +174,16 @@ func (r *runtime) run() error {
 		pool[i] = w
 	}
 
-	jobIDs := make(chan string)
+	jobs := make(chan Reservation)
 	var pollerMonitor, workerMonitor sync.WaitGroup
 	for _, w := range pool {
-		w.work(jobIDs, &workerMonitor)
+		w.workReservations(jobs, &workerMonitor)
 	}
 	for _, p := range pollers {
-		p.poll(jobIDs, r.config.Queue, r.config.Timeout, r.config.Interval, &pollerMonitor)
+		p.pollReservations(jobs, r.config.Queue, r.config.Timeout, r.config.Interval, &pollerMonitor)
 	}
 	pollerMonitor.Wait()
-	close(jobIDs)
+	close(jobs)
 	workerMonitor.Wait()
 	return nil
 }

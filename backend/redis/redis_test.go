@@ -1,6 +1,7 @@
-package linda
+package redis
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	miniredisserver "github.com/alicebob/miniredis/v2/server"
+	"github.com/amlun/linda/backend"
 	"github.com/gomodule/redigo/redis"
 )
 
@@ -25,10 +27,10 @@ func redisTestURL(server *miniredis.Miniredis) string {
 	return "redis://" + server.Addr() + "/0"
 }
 
-func newRedisTestBroker(t testing.TB) (*RedisBroker, *miniredis.Miniredis) {
+func newRedisTestBroker(t testing.TB) (*Broker, *miniredis.Miniredis) {
 	t.Helper()
 	server := newRedisTestServer(t)
-	broker := &RedisBroker{}
+	broker := &Broker{}
 	if err := broker.Connect(redisTestURL(server), time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -40,10 +42,10 @@ func newRedisTestBroker(t testing.TB) (*RedisBroker, *miniredis.Miniredis) {
 	return broker, server
 }
 
-func newRedisTestSaver(t testing.TB) (*RedisSaver, *miniredis.Miniredis) {
+func newRedisTestSaver(t testing.TB) (*Saver, *miniredis.Miniredis) {
 	t.Helper()
 	server := newRedisTestServer(t)
-	saver := &RedisSaver{}
+	saver := &Saver{}
 	if err := saver.Connect(redisTestURL(server), time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +104,7 @@ func recordRedisCommands(server *miniredis.Miniredis) func() []string {
 }
 
 func TestRedisPoolValidation(t *testing.T) {
+	server := newRedisTestServer(t)
 	for _, tc := range []struct {
 		name    string
 		url     string
@@ -125,6 +128,8 @@ func TestRedisPoolValidation(t *testing.T) {
 		{"overflow_query_timeout", "redis://127.0.0.1:6379/?timeout=9223372036854775807", time.Second},
 		{"repeated_query_timeout", "redis://127.0.0.1:6379/?timeout=1&timeout=2", time.Second},
 		{"malformed_query", "redis://127.0.0.1:6379/?timeout=%zz", time.Second},
+		{"malformed_unknown_query", redisTestURL(server) + "?x=%zz", time.Second},
+		{"semicolon_unknown_query", redisTestURL(server) + "?x=a;b", time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool, err := newRedisPool(tc.url, tc.timeout)
@@ -144,7 +149,7 @@ func TestRedisPoolChecksConnectivity(t *testing.T) {
 	for _, driver := range []interface {
 		Connect(string, time.Duration) error
 		Close() error
-	}{&RedisBroker{}, &RedisSaver{}} {
+	}{&Broker{}, &Saver{}} {
 		if err := driver.Connect(redisTestURL(server), time.Second); err == nil {
 			t.Fatalf("%T Connect accepted a failing PING", driver)
 		}
@@ -219,20 +224,20 @@ func TestRedisPoolIdleHealthChecks(t *testing.T) {
 	conn := broker.pool.Get()
 	defer conn.Close()
 	before = server.CommandCount()
-	if err := broker.pool.TestOnBorrow(conn, time.Now()); err != nil {
+	if err := broker.pool.TestOnBorrowContext(context.Background(), conn, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if got := server.CommandCount() - before; got != 0 {
 		t.Fatalf("recent connection health check issued %d commands", got)
 	}
-	if err := broker.pool.TestOnBorrow(conn, time.Now().Add(-redisHealthCheckInterval-time.Second)); err != nil {
+	if err := broker.pool.TestOnBorrowContext(context.Background(), conn, time.Now().Add(-redisHealthCheckInterval-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if got := server.CommandCount() - before; got != 1 {
 		t.Fatalf("idle connection health check issued %d commands; want one PING", got)
 	}
 	server.SetError("ERR failed health check")
-	if err := broker.pool.TestOnBorrow(conn, time.Now().Add(-redisHealthCheckInterval-time.Second)); err == nil {
+	if err := broker.pool.TestOnBorrowContext(context.Background(), conn, time.Now().Add(-redisHealthCheckInterval-time.Second)); err == nil {
 		t.Fatal("idle health check swallowed Redis error")
 	}
 }
@@ -248,8 +253,8 @@ func TestRedisPoolAuthenticationAndDatabase(t *testing.T) {
 				server.RequireUserAuth(username, password)
 			}
 			u := &url.URL{Scheme: "redis", Host: server.Addr(), Path: "/3", User: url.UserPassword(username, password)}
-			broker := &RedisBroker{}
-			saver := &RedisSaver{}
+			broker := &Broker{}
+			saver := &Saver{}
 			t.Cleanup(func() { broker.Close(); saver.Close() })
 			for _, driver := range []interface {
 				Connect(string, time.Duration) error
@@ -261,7 +266,7 @@ func TestRedisPoolAuthenticationAndDatabase(t *testing.T) {
 			if err := broker.Push("auth", "id"); err != nil {
 				t.Fatal(err)
 			}
-			job := &Job{ID: "id", Queue: "auth"}
+			job := &backend.Job{ID: "id", Queue: "auth"}
 			if err := saver.Put(job); err != nil {
 				t.Fatal(err)
 			}
@@ -275,10 +280,10 @@ func TestRedisPoolAuthenticationAndDatabase(t *testing.T) {
 				t.Fatal("driver leaked keys into database 0")
 			}
 			u.User = url.UserPassword(username, "wrong-password")
-			if err := (&RedisBroker{}).Connect(u.String(), time.Second); err == nil {
+			if err := (&Broker{}).Connect(u.String(), time.Second); err == nil {
 				t.Fatal("broker Connect accepted invalid credentials")
 			}
-			if err := (&RedisSaver{}).Connect(u.String(), time.Second); err == nil {
+			if err := (&Saver{}).Connect(u.String(), time.Second); err == nil {
 				t.Fatal("saver Connect accepted invalid credentials")
 			}
 		})
@@ -318,7 +323,7 @@ func TestRedisReconnect(t *testing.T) {
 	if err := saver.Connect(redisTestURL(second), time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if err := saver.Put(&Job{ID: "saved", Queue: "second"}); err != nil {
+	if err := saver.Put(&backend.Job{ID: "saved", Queue: "second"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := saver.Connect("redis://127.0.0.1:0", time.Second); err == nil {
@@ -331,8 +336,8 @@ func TestRedisReconnect(t *testing.T) {
 
 func TestRedisConcurrentLifecycle(t *testing.T) {
 	server := newRedisTestServer(t)
-	broker := &RedisBroker{}
-	saver := &RedisSaver{}
+	broker := &Broker{}
+	saver := &Saver{}
 	t.Cleanup(func() { broker.Close(); saver.Close() })
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
@@ -356,7 +361,7 @@ func TestRedisConcurrentLifecycle(t *testing.T) {
 				// remain safe and free from races on the driver's pool pointer.
 				broker.Push("concurrent", id)
 				broker.Reserve("concurrent", 0)
-				saver.Put(&Job{ID: id, Queue: "concurrent"})
+				saver.Put(&backend.Job{ID: id, Queue: "concurrent"})
 				saver.Get(id)
 				saver.Delete(id)
 			}

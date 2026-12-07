@@ -12,8 +12,25 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        redis: ['7', '8']
+        include:
+          - redis: '7'
+            postgres: '16'
+          - redis: '8'
+            postgres: '18'
     services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: linda
+          POSTGRES_PASSWORD: linda
+          POSTGRES_DB: linda
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U linda -d linda"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
       redis:
         image: redis:${{ matrix.redis }}
         ports:
@@ -25,6 +42,7 @@ jobs:
           --health-retries 10
     env:
       LINDA_REDIS_URL: redis://localhost:6379/0
+      LINDA_POSTGRES_URL: postgres://linda:linda@localhost:5432/linda?sslmode=disable&timeout=5000
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -37,10 +55,12 @@ jobs:
           go mod verify
           go mod tidy -diff
       - name: Check formatting
-        run: test -z "$(gofmt -l .)"
+        run: |
+          unformatted=$(gofmt -l *.go backend internal example)
+          test -z "$unformatted"
       - name: Static analysis
         run: go vet ./...
       - name: Tests and race detector
-        run: go test -race -shuffle=on -coverprofile=coverage.out ./...
+        run: go test -mod=readonly -race -shuffle=on -timeout=120s -coverprofile=coverage.out ./...
       - name: Build examples
         run: go build ./...

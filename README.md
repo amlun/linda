@@ -6,7 +6,9 @@
 
 Linda polls background jobs from a broker and dispatches them to concurrent workers.
 The broker manages ready, reserved and delayed job IDs; the saver stores payloads and
-execution state. Redis and Redis over TLS are supported out of the box.
+execution state. Redis, Redis over TLS and PostgreSQL are supported out of the box.
+PostgreSQL can share one store for transactional enqueue and completion, with
+lease tokens protecting against stale workers.
 
 ## Installation
 
@@ -46,10 +48,7 @@ job := &linda.Job{
     ID: "example-1", Queue: "test", Retry: 3, CreatedAt: time.Now(),
     Payload: linda.Payload{Class: "printArgs", Args: []interface{}{"hello"}},
 }
-if err := s.Put(job); err != nil {
-    return err
-}
-return b.Push(job.Queue, job.ID)
+return linda.Enqueue(context.Background(), b, s, job, 0)
 ```
 
 Register the handler and run a consumer:
@@ -81,9 +80,46 @@ support Redis authentication and database selection, for example
 `rediss://user:password@redis.example.com:6379/1?timeout=2000`. The optional `timeout`
 is a positive integer in milliseconds (default 1000), applied to connecting,
 reading and writing. Constructors report connection and authentication failures.
-When upgrading an application that checks for missing saved jobs, import
-`github.com/gomodule/redigo/redis` for `redis.ErrNil`. RedisSaver requires job IDs
+When upgrading an application that checks for missing saved jobs, legacy
+`RedisSaver.Get` preserves `github.com/gomodule/redigo/redis.ErrNil`.
+`RedisSaver.GetContext` matches both `linda.ErrJobNotFound` and `redis.ErrNil` using
+`errors.Is`; PostgreSQL uses `linda.ErrJobNotFound`. RedisSaver requires job IDs
 and queue names to be valid UTF-8 so JSON persistence preserves their exact values.
+Redis context methods report caller cancellation and deadlines with
+`context.Canceled` and `context.DeadlineExceeded`, respectively. A configured
+network timeout that expires sooner retains its network error type.
+
+## PostgreSQL
+
+Use a shared store to atomically save/publish jobs and save/acknowledge execution
+results. PostgreSQL workers use lease tokens automatically:
+
+```go
+ctx := context.Background()
+store, err := linda.NewPostgres(ctx,
+    "postgres://linda:password@localhost:5432/jobs?sslmode=require&timeout=2000")
+if err != nil {
+    return err
+}
+defer store.Close()
+// Run during installation/deployment; opening a store does not create tables.
+if err := store.Migrate(ctx); err != nil {
+    return err
+}
+b, s := store.Broker(), store.Saver()
+return linda.Enqueue(ctx, b, s, job, 0)
+```
+
+Pass those same views to `Init` to enable transactional completion. The caller owns
+the store and closes it after `Run` returns. Closing a view does not close its
+siblings. `NewBroker` / `NewSaver` also accept `postgres://` and `postgresql://`,
+each creating an independent pool. Identical URLs alone do not share transactions.
+Redis/PostgreSQL mixed pairs are supported with separate save and queue operations.
+
+See [PostgreSQL configuration, migrations and guarantees](docs/postgresql.md) for
+schema isolation, connection options, duplicate handling, leases and operations.
+A complete example is available with `go run ./example/postgres -migrate` after
+setting `LINDA_POSTGRES_URL`.
 
 ## Execution and retries
 
@@ -96,8 +132,9 @@ and queue names to be valid UTF-8 so JSON persistence preserves their exact valu
 | `State.RunTimes` | Number of successful handler calls. `LastRunAt` records the most recent successful call. |
 
 One-shot failures below the failure limit retry after 300 seconds. Handler errors
-and panics are logged; a worker continues processing subsequent jobs. Execution
-state is saved **before** the broker acknowledges or reschedules the job. If saving
+and panics are logged; a worker continues processing subsequent jobs. Independent
+backends save execution state **before** the broker acknowledges or reschedules
+the job. Shared PostgreSQL views commit both changes in one transaction. If saving
 fails, the reservation remains for recovery after its timeout. Once the failure
 limit has been saved, redelivery of a failed one-shot job only retries acknowledgment;
 it does not run the handler again. Completed job records remain in the saver and can
@@ -107,7 +144,13 @@ Jobs are delivered **at least once**. Handlers should be idempotent, and reserva
 `Timeout` should exceed the maximum expected handler duration. Reservations are not
 renewed while a handler runs. A process crash between a side effect and its saved
 state or acknowledgment can cause another execution. Enqueue each job ID once and
-avoid reusing a job ID while it is pending or running.
+avoid reusing a job ID while it is pending or running. PostgreSQL's lease methods
+reject stale acknowledgments; a shared store also rejects stale state writes.
+
+`Enqueue(ctx, b, s, job, delay)` selects atomic operations when available, otherwise
+saves then publishes. It validates portable routing (nonempty UTF-8 without NUL)
+and nonnegative delay/period values fitting `time.Duration`, before any writes.
+A publish failure on independent backends leaves the saved record for recovery.
 
 ## Configuration and shutdown
 
@@ -136,9 +179,19 @@ linda.RegisterBrokerFactory("custom", func() linda.Broker { return &MyBroker{} }
 linda.RegisterSaverFactory("custom", func() linda.Saver { return &MySaver{} })
 ```
 
+The shared types live in `backend`. Root types such as `linda.Job`, `linda.Broker`,
+`linda.Saver`, `linda.RedisBroker` and `linda.RedisSaver` remain aliases, preserving
+existing source compatibility. Driver packages can be imported independently of
+the runtime. Optional `LeaseBroker`, `ContextSaver`, `ContextBroker` and
+`AtomicBroker` capabilities let new drivers opt into cancellation, leases and
+transactions without changing the original interfaces. `AtomicBroker.AtomicWith`
+must return a coordinator only when the two supplied drivers share a transaction.
+
 The original `RegisterBroker` and `RegisterSaver` APIs remain available and reuse the
 provided instance. `RegisterWorkers` may run concurrently with processing and rejects
 nil handlers.
+
+See [the directory layout and driver extension guide](docs/architecture.md).
 
 ## Tests and benchmarks
 
@@ -160,7 +213,14 @@ An optional integration test uses only unique job/queue keys on a real Redis ser
 LINDA_REDIS_URL=redis://localhost:6379/0 go test -run TestRedisIntegration -v
 ```
 
-CI runs the tests and race detector with Redis 7 and 8 service containers.
+CI runs the tests and race detector against Redis 7 / PostgreSQL 16 and Redis 8 /
+PostgreSQL 18. PostgreSQL tests use isolated temporary schemas and skip when the
+connection URL is absent:
+
+```sh
+LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disable&timeout=5000' \
+  go test -race -shuffle=on ./...
+```
 
 Redis Lua scripts are cached with `EVALSHA` and transparently reloaded after a script
 cache flush. Expired jobs move in batches of up to 100 per source queue per poll;
@@ -186,5 +246,6 @@ regression checks; measure production throughput against your Redis deployment.
 
 Inspired by [beanstalkd](https://github.com/kr/beanstalkd) and
 [goworker](https://github.com/benmanns/goworker). Built with
-[redigo](https://github.com/gomodule/redigo) and
+[redigo](https://github.com/gomodule/redigo),
+[pgx](https://github.com/jackc/pgx) and
 [logrus](https://github.com/sirupsen/logrus).

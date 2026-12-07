@@ -1,6 +1,7 @@
-package linda
+package redis
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/amlun/linda/backend"
 	"github.com/gomodule/redigo/redis"
 )
 
@@ -16,8 +18,8 @@ const (
 	JobInfoPrefix = "linda:job:%s:info"
 )
 
-// RedisSaver persists job records in Redis.
-type RedisSaver struct {
+// Saver persists job records in Redis.
+type Saver struct {
 	mu   sync.RWMutex
 	url  string
 	pool *redis.Pool
@@ -25,7 +27,7 @@ type RedisSaver struct {
 
 // Connect validates the configuration and connects to the Redis backend.
 // A failed reconnect leaves the existing connection pool usable.
-func (r *RedisSaver) Connect(rawURL string, timeout time.Duration) error {
+func (r *Saver) Connect(rawURL string, timeout time.Duration) error {
 	if r == nil {
 		return errRedisNotConnected
 	}
@@ -44,7 +46,7 @@ func (r *RedisSaver) Connect(rawURL string, timeout time.Duration) error {
 }
 
 // Close closes the saver. Closing a nil or unconnected saver is safe.
-func (r *RedisSaver) Close() error {
+func (r *Saver) Close() error {
 	if r == nil {
 		return nil
 	}
@@ -58,18 +60,23 @@ func (r *RedisSaver) Close() error {
 	return pool.Close()
 }
 
-func (r *RedisSaver) connection() (redis.Conn, error) {
+func (r *Saver) connectionContext(ctx context.Context) (redis.Conn, error) {
 	if r == nil {
 		return nil, errRedisNotConnected
 	}
 	r.mu.RLock()
 	pool := r.pool
 	r.mu.RUnlock()
-	return getRedisConnection(pool)
+	return getRedisConnectionContext(ctx, pool)
 }
 
 // Put persists a complete job record.
-func (r *RedisSaver) Put(job *Job) error {
+func (r *Saver) Put(job *backend.Job) error {
+	return r.PutContext(context.Background(), job)
+}
+
+// PutContext persists a complete job record and supports cancellation.
+func (r *Saver) PutContext(ctx context.Context, job *backend.Job) error {
 	if err := validateRedisJob(job); err != nil {
 		return err
 	}
@@ -77,31 +84,44 @@ func (r *RedisSaver) Put(job *Job) error {
 	if err != nil {
 		return fmt.Errorf("encode redis job %q: %w", job.ID, err)
 	}
-	conn, err := r.connection()
+	conn, err := r.connectionContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	_, err = conn.Do("SET", fmt.Sprintf(JobInfoPrefix, job.ID), data)
+	_, err = doRedisContext(conn, ctx, "SET", fmt.Sprintf(JobInfoPrefix, job.ID), data)
 	return err
 }
 
 // Get retrieves a job. Missing records return redis.ErrNil; malformed records
 // return an error and never a nil job with a nil error.
-func (r *RedisSaver) Get(id string) (*Job, error) {
+func (r *Saver) Get(id string) (*backend.Job, error) {
+	job, err := r.GetContext(context.Background(), id)
+	if errors.Is(err, redis.ErrNil) {
+		return nil, redis.ErrNil // Preserve direct comparisons in legacy callers.
+	}
+	return job, err
+}
+
+// GetContext retrieves a job. Missing records match both backend.ErrJobNotFound
+// and redis.ErrNil through errors.Is.
+func (r *Saver) GetContext(ctx context.Context, id string) (*backend.Job, error) {
 	if id == "" {
 		return nil, errors.New("redis job ID must not be empty")
 	}
-	conn, err := r.connection()
+	conn, err := r.connectionContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	data, err := redis.Bytes(conn.Do("GET", fmt.Sprintf(JobInfoPrefix, id)))
+	data, err := redis.Bytes(doRedisContext(conn, ctx, "GET", fmt.Sprintf(JobInfoPrefix, id)))
+	if errors.Is(err, redis.ErrNil) {
+		return nil, errors.Join(backend.ErrJobNotFound, redis.ErrNil)
+	}
 	if err != nil {
 		return nil, err
 	}
-	var job *Job
+	var job *backend.Job
 	if err := json.Unmarshal(data, &job); err != nil {
 		return nil, fmt.Errorf("decode redis job %q: %w", id, err)
 	}
@@ -115,20 +135,25 @@ func (r *RedisSaver) Get(id string) (*Job, error) {
 }
 
 // Delete removes a job. Deleting an absent job is safe.
-func (r *RedisSaver) Delete(id string) error {
+func (r *Saver) Delete(id string) error {
+	return r.DeleteContext(context.Background(), id)
+}
+
+// DeleteContext removes a job and supports cancellation.
+func (r *Saver) DeleteContext(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("redis job ID must not be empty")
 	}
-	conn, err := r.connection()
+	conn, err := r.connectionContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	_, err = conn.Do("DEL", fmt.Sprintf(JobInfoPrefix, id))
+	_, err = doRedisContext(conn, ctx, "DEL", fmt.Sprintf(JobInfoPrefix, id))
 	return err
 }
 
-func validateRedisJob(job *Job) error {
+func validateRedisJob(job *backend.Job) error {
 	if job == nil {
 		return errors.New("redis job must not be nil")
 	}

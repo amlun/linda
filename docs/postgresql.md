@@ -1,0 +1,216 @@
+# PostgreSQL
+
+Linda includes PostgreSQL broker and saver drivers built on pgx. The drivers use
+short database transactions; a handler never runs inside a queue transaction.
+The CI matrix exercises PostgreSQL 16 and 18.
+
+## Shared store
+
+Use one store when the broker and saver should commit together:
+
+```go
+ctx := context.Background()
+store, err := linda.NewPostgres(ctx,
+    "postgres://linda:password@localhost:5432/jobs?sslmode=require&timeout=2000")
+if err != nil {
+    return err
+}
+defer store.Close()
+
+// Run explicitly during installation or a controlled deployment step.
+if err := store.Migrate(ctx); err != nil {
+    return err
+}
+b, s := store.Broker(), store.Saver()
+
+job := &linda.Job{
+    ID: "email-123", Queue: "emails", Retry: 3, CreatedAt: time.Now(),
+    Payload: linda.Payload{Class: "sendEmail", Args: []interface{}{"hello"}},
+}
+if err := linda.Enqueue(ctx, b, s, job, 0); err != nil {
+    return err
+}
+
+linda.RegisterWorkers("sendEmail", func(args ...interface{}) error {
+    // Perform an idempotent operation.
+    return nil
+})
+if err := linda.Init(linda.Config{
+    Queue: "emails", Timeout: 120, Interval: 250 * time.Millisecond,
+    PollerNum: 2, WorkerNum: 8,
+}, b, s); err != nil {
+    return err
+}
+return linda.Run()
+```
+
+`Enqueue` takes a delay in seconds; zero publishes immediately. It automatically
+selects a transaction when `b` and `s` are views of the same store. The worker also
+automatically commits saved execution state and acknowledgment or rescheduling in
+one transaction. If either write fails, both changes roll back. A connection loss
+while waiting for the `COMMIT` response can leave the caller unsure whether the
+transaction committed; atomicity still holds. Inspect the saved ID and current
+queue/lease state before deciding how to recover. Retrying a committed enqueue
+returns `ErrJobExists`; retrying a committed finish returns `ErrLeaseLost`.
+
+Closing a broker/saver view detaches that view. It does not close sibling views or
+the caller-owned store. `Run` closes the views passed to `Init`; the caller must
+still close the store. New views may be created while the store remains open.
+`Store.Close` cancels pending database operations and closes the shared pool.
+Do not close the store before graceful worker shutdown has finished.
+
+A complete example publishes a job, runs it, and stops:
+
+```sh
+LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disable' \
+  go run ./example/postgres -migrate
+```
+
+Use `sslmode=disable` only for a local development connection. PostgreSQL's normal
+TLS options are passed through to pgx.
+
+## Schema and configuration
+
+Both `postgres://` and `postgresql://` are accepted. Normal pgx URL settings, such
+as `sslmode`, `connect_timeout`, `application_name` and `pool_max_conns`, are
+supported. Ordinary pgx parameters retain their original encoding and order: use
+`%20` for spaces, while `+` is a literal plus. For example,
+`application_name=linda%20worker` and
+`options=-c%20statement_timeout%3D4000` pass through unchanged. Linda consumes two
+extra query parameters before passing the URL to pgx:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `timeout` | `1000` | Positive milliseconds, bounding connection establishment and each database operation. A shorter context deadline takes precedence. |
+| `schema` | `public` | Existing schema containing Linda's tables. Identifiers are quoted, independently of `search_path`. |
+
+Schema names must be nonempty valid UTF-8, contain no NUL, and fit PostgreSQL's
+63-byte identifier limit. Duplicate `schema` or `timeout` parameters are rejected.
+Job IDs and queue names must be nonempty valid UTF-8 without NUL and fit
+PostgreSQL's B-tree index tuple limits. Use short routing fields and put larger
+content in the payload. Oversized index keys return the original PostgreSQL
+error; shared-store `Enqueue` rolls back both inserts. Delays and lease timeouts
+are integer seconds fitting a Go `time.Duration` (about 292 years).
+
+`Open`, `NewPostgres`, `NewBroker` and `NewSaver` verify connectivity but never
+create schemas or tables. To use a separate namespace, create it once with your
+deployment role, then run `Migrate` with `?schema=linda`:
+
+```sql
+CREATE SCHEMA linda AUTHORIZATION linda;
+```
+
+`Migrate` creates these tables and their index, and can be called repeatedly.
+Concurrent migrations are serialized with a database advisory transaction lock.
+It requires table/index creation privileges in the selected schema; the runtime
+role needs only access to the existing tables and identity sequence.
+
+| Table | Contents |
+| --- | --- |
+| `linda_jobs` | Job ID primary key, queue name, complete job document in a `json` column. |
+| `linda_queue` | Queue/ID primary key, next eligible time, current lease token, insertion sequence. |
+
+The queue index is `(queue, available_at, sequence)`. Eligibility uses database
+time and an indexable range condition. Claiming a row changes `available_at` to
+its lease expiry; releasing it changes the field to its next scheduled time.
+Expired tasks can be claimed directly, so no separate migration sweep is needed.
+There is intentionally no foreign key between the two tables, allowing the broker
+and saver to use different storage systems. JSON payload strings may include an
+escaped NUL; routing fields cannot.
+
+## Leases and delivery guarantees
+
+Workers claim a task with `FOR UPDATE SKIP LOCKED` and receive a fresh random token
+and expiry. The claim transaction ends before the handler begins. Multiple
+consumers can claim different rows without waiting for one another's row locks.
+Concurrent execution does not guarantee strict FIFO ordering.
+
+`AckLease`, `ReleaseLease` and transactional `Finish` require the current token and
+an unexpired lease. Expiry is checked with the current database clock after row
+locks have been acquired, including a recheck after a saved-job lock wait. A stale
+worker receives `ErrLeaseLost`; its transactional `Finish` saves no state and
+cannot remove or reschedule another delivery. The client-side `ExpiresAt` value
+is informational and does not authorize an acknowledgment. Internal transactions
+explicitly use `READ COMMITTED`, independently of the connection's
+`default_transaction_isolation`, so a replaced token discovered after a lock wait
+consistently returns `ErrLeaseLost`.
+
+Delivery remains **at least once**. A handler may perform an external side effect
+before its lease expires or before the process crashes. A database transaction
+cannot undo that external side effect. Use idempotent handlers and set
+`Config.Timeout` above the longest expected execution time, including dispatch
+wait. Automatic lease renewal is not implemented.
+
+The legacy `Reserve`/`Delete`/`Release` API remains available. `Reserve` with zero
+timeout consumes an eligible ID directly. A positive timeout creates a lease but
+returns only the ID. Legacy `Delete` and `Release` cannot distinguish delivery
+attempts; use the lease methods for manual multi-consumer implementations. Linda's
+runtime selects the lease methods automatically.
+
+## Duplicates and saved records
+
+Transactional `Enqueue` inserts a new job and queue entry. A duplicate saved ID or
+pending `(queue, ID)` returns `ErrJobExists` and rolls back both inserts, preserving
+existing data and leases. Completed saved records remain available; explicitly
+delete a completed record before deliberately reusing its ID. Prefer a new ID for
+each new logical job.
+
+The independent saver `Put` API remains an upsert. Broker `Push` and `Later` reject
+duplicate pending entries instead of resetting their lease or availability.
+Missing saved records return `ErrJobNotFound`. Match these errors with `errors.Is`.
+
+## Separate or mixed backends
+
+These constructors create separate pools, even for identical URLs:
+
+```go
+b, err := linda.NewBroker(postgresURL)
+// Check err and defer b.Close().
+s, err := linda.NewSaver(postgresURL)
+// Check err and defer s.Close().
+```
+
+They support the normal interfaces and lease checks, but cannot participate in
+one transaction. Use the shared-store constructor for atomic enqueue and finish.
+Standalone PostgreSQL drivers expose `Migrate(ctx)` too.
+
+A PostgreSQL broker can be paired with a Redis saver, or a Redis broker with a
+PostgreSQL saver. `linda.Enqueue` then saves first and publishes second. Failure
+between those operations can leave saved data without a queue entry. Workers save
+state before acknowledging or rescheduling, as in the original API. With a
+PostgreSQL broker the acknowledgment is lease-protected, but a write to a separate
+saver cannot be fenced by the PostgreSQL transaction. Such combinations require
+idempotence and the same recovery planning as other independent backends.
+
+Context methods allow callers to cancel database/Redis operations. During Linda
+shutdown only polling is cancelled; in-flight handlers and result writes drain
+before the driver views close. Third-party legacy drivers without context methods
+retain their own timeout behavior.
+
+## Operations and tests
+
+Keep `pool_max_conns` within the database connection budget, accounting for every
+process and independent driver pool. The queue table is frequently updated and
+deleted, so monitor autovacuum, table/index size and query latency. Remove retained
+completed job documents according to the application's retention policy.
+`LISTEN/NOTIFY` is not required; polling is the durable discovery mechanism.
+
+Integration tests create unique temporary schemas and drop only those schemas.
+The test role therefore needs schema creation privileges. Connection-loss tests
+terminate only their own blocked session, identified by its PID, database, role
+and unique application name, then verify rollback and recovery using the same
+pool. Never point tests at a database whose role cannot safely create and clean up
+isolated schemas.
+
+```sh
+LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disable&timeout=5000' \
+  go test -race -shuffle=on ./...
+```
+
+Without `LINDA_POSTGRES_URL`, database integration tests skip; unit tests still run.
+The suite covers shared Broker/Saver behavior, concurrent claims and competing
+completions, stale lease rejection under different connection isolation defaults,
+lock waits across expiry, transaction rollback, cancellation during enqueue and
+finish, oversized routing index keys, preserved URL settings, server-side
+connection termination, pool recovery, independent connection lifecycle, schema
+quoting, and mixed Redis/PostgreSQL runtime execution.

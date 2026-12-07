@@ -4,26 +4,23 @@ import (
 	"errors"
 	neturl "net/url"
 	"sync"
-	"time"
+
+	"github.com/amlun/linda/backend"
 )
 
 var UnknownSaver = errors.New("unknown saver scheme")
 
 // Saver stores job payloads and execution state.
 // Implementations must support concurrent calls from workers.
-type Saver interface {
-	Connect(rawURL string, timeout time.Duration) error
-	Close() error
-	Put(job *Job) error
-	Get(id string) (*Job, error)
-	Delete(id string) error
-}
+type Saver = backend.Saver
 
 var (
 	saverMutex     sync.RWMutex
 	saverFactories = map[string]func() Saver{
-		"redis":  func() Saver { return &RedisSaver{} },
-		"rediss": func() Saver { return &RedisSaver{} },
+		"redis":      func() Saver { return &RedisSaver{} },
+		"rediss":     func() Saver { return &RedisSaver{} },
+		"postgres":   func() Saver { return &PostgresSaver{} },
+		"postgresql": func() Saver { return &PostgresSaver{} },
 	}
 )
 

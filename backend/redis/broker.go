@@ -1,6 +1,7 @@
-package linda
+package redis
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -20,8 +21,8 @@ const (
 	DelayedQueueName = "queue:%s:delayed"
 )
 
-// RedisBroker is a broker driver backed by Redis.
-type RedisBroker struct {
+// Broker is a broker driver backed by Redis.
+type Broker struct {
 	mu   sync.RWMutex
 	url  string
 	pool *redis.Pool
@@ -29,7 +30,7 @@ type RedisBroker struct {
 
 // Connect validates the configuration and connects to the Redis backend.
 // A failed reconnect leaves the existing connection pool usable.
-func (r *RedisBroker) Connect(rawURL string, timeout time.Duration) error {
+func (r *Broker) Connect(rawURL string, timeout time.Duration) error {
 	if r == nil {
 		return errRedisNotConnected
 	}
@@ -48,7 +49,7 @@ func (r *RedisBroker) Connect(rawURL string, timeout time.Duration) error {
 }
 
 // Close closes the broker. Closing a nil or unconnected broker is safe.
-func (r *RedisBroker) Close() error {
+func (r *Broker) Close() error {
 	if r == nil {
 		return nil
 	}
@@ -62,20 +63,24 @@ func (r *RedisBroker) Close() error {
 	return pool.Close()
 }
 
-func (r *RedisBroker) connection() (redis.Conn, error) {
+func (r *Broker) connection() (redis.Conn, error) {
+	return r.connectionContext(context.Background())
+}
+
+func (r *Broker) connectionContext(ctx context.Context) (redis.Conn, error) {
 	if r == nil {
 		return nil, errRedisNotConnected
 	}
 	r.mu.RLock()
 	pool := r.pool
 	r.mu.RUnlock()
-	return getRedisConnection(pool)
+	return getRedisConnectionContext(ctx, pool)
 }
 
 // MigrateExpiredJobs appends at most 100 expired delayed jobs and 100 expired
 // reserved jobs to the ready queue per call. Each source keeps Redis score order
 // (with member order breaking ties), and existing ready jobs remain first.
-func (r *RedisBroker) MigrateExpiredJobs(queue string) {
+func (r *Broker) MigrateExpiredJobs(queue string) {
 	if err := validateRedisQueue(queue); err != nil {
 		logrus.Error(err)
 		return
@@ -97,7 +102,7 @@ func (r *RedisBroker) MigrateExpiredJobs(queue string) {
 
 // Reserve removes the next ready job and optionally reserves it for timeout
 // seconds. A zero timeout removes it directly. An empty queue returns "", nil.
-func (r *RedisBroker) Reserve(queue string, timeout int64) (string, error) {
+func (r *Broker) Reserve(queue string, timeout int64) (string, error) {
 	if err := validateRedisQueue(queue); err != nil {
 		return "", err
 	}
@@ -130,7 +135,7 @@ func (r *RedisBroker) Reserve(queue string, timeout int64) (string, error) {
 }
 
 // Delete acknowledges a reserved job. Deleting an absent job is safe.
-func (r *RedisBroker) Delete(queue, id string) error {
+func (r *Broker) Delete(queue, id string) error {
 	if err := validateRedisJobID(queue, id); err != nil {
 		return err
 	}
@@ -144,7 +149,7 @@ func (r *RedisBroker) Delete(queue, id string) error {
 }
 
 // Release moves a reserved job to the delayed queue for delay seconds.
-func (r *RedisBroker) Release(queue, id string, delay int64) error {
+func (r *Broker) Release(queue, id string, delay int64) error {
 	if err := validateRedisJobID(queue, id); err != nil {
 		return err
 	}
@@ -162,21 +167,31 @@ func (r *RedisBroker) Release(queue, id string, delay int64) error {
 }
 
 // Push appends a job to the ready queue.
-func (r *RedisBroker) Push(queue, id string) error {
+func (r *Broker) Push(queue, id string) error {
+	return r.PushContext(context.Background(), queue, id)
+}
+
+// PushContext appends a job to the ready queue and supports cancellation.
+func (r *Broker) PushContext(ctx context.Context, queue, id string) error {
 	if err := validateRedisJobID(queue, id); err != nil {
 		return err
 	}
-	conn, err := r.connection()
+	conn, err := r.connectionContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	_, err = conn.Do("RPUSH", fmt.Sprintf(QueueName, queue), id)
+	_, err = doRedisContext(conn, ctx, "RPUSH", fmt.Sprintf(QueueName, queue), id)
 	return err
 }
 
 // Later schedules a job to become ready after delay seconds.
-func (r *RedisBroker) Later(queue, id string, delay int64) error {
+func (r *Broker) Later(queue, id string, delay int64) error {
+	return r.LaterContext(context.Background(), queue, id, delay)
+}
+
+// LaterContext schedules a job after delay seconds and supports cancellation.
+func (r *Broker) LaterContext(ctx context.Context, queue, id string, delay int64) error {
 	if err := validateRedisJobID(queue, id); err != nil {
 		return err
 	}
@@ -184,12 +199,12 @@ func (r *RedisBroker) Later(queue, id string, delay int64) error {
 	if err != nil {
 		return err
 	}
-	conn, err := r.connection()
+	conn, err := r.connectionContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	_, err = conn.Do("ZADD", fmt.Sprintf(DelayedQueueName, queue), expires, id)
+	_, err = doRedisContext(conn, ctx, "ZADD", fmt.Sprintf(DelayedQueueName, queue), expires, id)
 	return err
 }
 
