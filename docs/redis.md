@@ -103,10 +103,24 @@ queues return an empty ID and no error.
 
 `Delete` acknowledges a reserved ID. `Release` moves an ID to the delayed set.
 `MigrateExpiredJobs` returns due delayed and expired reserved IDs to the ready
-list. The legacy runtime calls that hook before reserving. Each invocation moves
-at most 100 IDs from each source, preserving score/member order within the source
-and placing them after existing ready IDs. Eligibility timestamps use the client
-clock; keep consumer clocks synchronized.
+list. Each invocation moves at most 100 IDs from each source, preserving
+score/member order within the source and placing them after existing ready IDs.
+Eligibility timestamps use the client clock; keep consumer clocks synchronized.
+
+`ReserveReady` performs that migration and then reserves one ready ID in a
+single round trip. It follows the same batch size, order and zero-timeout rule
+as `MigrateExpiredJobs` followed by `Reserve`. Linda's poller uses it for this
+driver and does not call the migration hook separately. Direct callers can keep
+using the separate methods. A wrong-type ready list fails before a delayed or
+reserved ID is removed. As with the original scripts, Redis does not roll back
+earlier successful calls in the same script.
+
+`QueueStats` reports logical depth with `LLEN` and `ZCOUNT` and does not change
+keys. Due delayed IDs and expired reservations count as ready. `Cancel` removes
+every ready copy of an ID and its delayed member. It does not remove a
+reservation, including one that has already expired, and it does not delete the
+saved record. Both methods accept a context and use the same deadline behavior
+as the other context commands.
 
 Lua scripts use `EVALSHA` and reload transparently after a script cache miss.
 Connections idle for at least one minute receive a health check when borrowed;
@@ -140,8 +154,18 @@ see [driver compatibility](architecture.md#compatibility).
 
 ## Examples and testing
 
-From a repository checkout with local Redis at `localhost:6379`, start the
-[consumer](../example/print_args/main.go) in one terminal:
+From a repository checkout, the programs under [`examples/`](../examples/README.md)
+publish with `Enqueue` and exit after the job runs. `examples/redis` prints one
+job, `examples/delayed` waits out a two-second delay, and `examples/retry` fails
+once and succeeds after `RetryDelay`. With local Redis at `localhost:6379`:
+
+```sh
+go run ./examples/redis
+go run ./examples/delayed
+go run ./examples/retry
+```
+
+The original [consumer](../example/print_args/main.go) still runs until a signal:
 
 ```sh
 go run ./example/print_args

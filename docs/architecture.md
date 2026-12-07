@@ -28,7 +28,8 @@ linda/
 │   ├── driverutil/           Common URL timeout parsing
 │   └── backendtest/          Reusable Broker/Saver behavior tests
 ├── docs/                     Runtime, driver, operations and testing guides
-├── example/                  Runnable Redis and PostgreSQL examples
+├── example/                  Original Redis and PostgreSQL examples
+├── examples/                 Enqueue-based programs and demo recordings
 ├── .github/workflows/        Redis/PostgreSQL test matrix
 ├── broker.go, saver.go       Root aliases and driver factory registration
 ├── redis.go, postgres.go     Built-in driver aliases and constructors
@@ -95,6 +96,10 @@ or publishing, so its rules must match the wrapper's actual routing behavior.
 | `ContextBroker` | `Enqueue` uses cancellable publish operations. |
 | `LeaseBroker` | Pollers forward full reservations; workers acknowledge/release using the token. |
 | `AtomicBroker` | A coordinator returned by `AtomicWith(saver)` provides transactional enqueue and finish. |
+| `QueueInspector` | `QueueStats` reports logical ready, reserved and delayed depth without changing membership. |
+| `JobCanceler` | `Cancel` removes ready and delayed entries for one ID. A live reservation is left in place, and the saved record is not deleted. |
+| `LeaseRenewer` | `RenewLease` extends a live token lease and keeps the token. Linda calls it only when `Config.LeaseRenew` is positive. |
+| `ReserveReadyBroker` | `ReserveReady` migrates due IDs and reserves one ready ID in one round trip. The poller uses it instead of `MigrateExpiredJobs` plus `Reserve` when the broker is not a `LeaseBroker`. |
 
 `QueueValidator.ValidateQueue` must perform no I/O and leave backend state
 unchanged. Brokers with storage-specific naming restrictions can implement it to
@@ -129,7 +134,9 @@ Publishing and worker completion select capabilities independently:
 2. Otherwise it saves through `ContextSaver` when available, then publishes
    through `ContextBroker` when available. Legacy methods are the fallback.
 3. Pollers use `LeaseBroker.ReserveLease` when supported and pass the complete
-   reservation to workers. Other brokers keep the migration/reserve path.
+   reservation to workers. Brokers that implement `ReserveReadyBroker` migrate
+   and reserve in that call. Other brokers keep the separate migration/reserve
+   path.
 4. Workers use transactional `Finish` only when both the lease capability and a
    shared coordinator are available. Other workers save first, then acknowledge
    or reschedule through the appropriate lease or legacy method.

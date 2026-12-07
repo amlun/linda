@@ -43,6 +43,8 @@ func TestContextMethodsRejectCancelledOrNilContext(t *testing.T) {
 			"put":    func() error { return saver.PutContext(ctx, redisTestJob()) },
 			"get":    func() error { _, err := saver.GetContext(ctx, "id"); return err },
 			"delete": func() error { return saver.DeleteContext(ctx, "id") },
+			"stats":  func() error { _, err := broker.QueueStats(ctx, "queue"); return err },
+			"cancel": func() error { _, err := broker.Cancel(ctx, "queue", "id"); return err },
 		} {
 			t.Run(name, func(t *testing.T) {
 				before := server.CommandCount()

@@ -13,6 +13,7 @@ type poller struct {
 	process
 	broker Broker
 	lease  LeaseBroker
+	ready  ReserveReadyBroker
 	quit   <-chan struct{}
 }
 
@@ -22,7 +23,13 @@ func newPoller(b Broker, quit <-chan struct{}) (*poller, error) {
 		return nil, err
 	}
 	lease, _ := b.(LeaseBroker)
-	return &poller{process: *process, broker: b, lease: lease, quit: quit}, nil
+	p := &poller{process: *process, broker: b, lease: lease, quit: quit}
+	// Lease brokers claim expired work directly. ReserveReady replaces the
+	// separate migration and reserve round trips for everyone else.
+	if lease == nil {
+		p.ready, _ = b.(ReserveReadyBroker)
+	}
+	return p, nil
 }
 
 // poll preserves the original internal entry point for legacy callers. Both
@@ -73,9 +80,10 @@ func (p *poller) startPolling(queue string, timeout int64, interval time.Duratio
 			if p.stopped(ctx) {
 				return
 			}
-			// Lease-aware drivers select eligible records directly. Redis-style
-			// migration remains part of the legacy broker path only.
-			if p.lease == nil {
+			// Lease-aware drivers select eligible records directly. ReserveReady
+			// migrates inside the reserve call. Other brokers keep the legacy
+			// migration hook immediately before Reserve.
+			if p.lease == nil && p.ready == nil {
 				p.broker.MigrateExpiredJobs(queue)
 				if p.stopped(ctx) {
 					return
@@ -119,6 +127,10 @@ func (p *poller) reserve(ctx context.Context, queue string, timeout int64) (Rese
 			return Reservation{}, errors.New("broker returned a reservation with an invalid queue or empty lease token")
 		}
 		return reservation, nil
+	}
+	if p.ready != nil {
+		id, err := p.ready.ReserveReady(queue, timeout)
+		return Reservation{ID: id, Queue: queue}, err
 	}
 	id, err := p.broker.Reserve(queue, timeout)
 	return Reservation{ID: id, Queue: queue}, err

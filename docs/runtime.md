@@ -128,15 +128,26 @@ includes publishing, optional migration and shutdown in a single program.
 | `Interval` | `time.Duration` | Positive pause after an empty or unsuccessful poll. Backlogged queues are consumed continuously. |
 | `PollerNum` | Count | Zero defaults to one; negative values are rejected. |
 | `WorkerNum` | Count | Positive number of concurrent workers. |
+| `RetryDelay` | `time.Duration` | Whole seconds. Zero keeps the 300 second retry delay. A negative value or a fractional second is rejected. |
+| `OnExhausted` | Function | Called after a one-shot job reaches `Retry` and that terminal state has been saved and acknowledged. Nil keeps the historical behavior. |
+| `LeaseRenew` | `time.Duration` | Zero disables renewal. A positive interval must be shorter than `Timeout` and requires `LeaseRenewer`. |
 
 The URL `timeout` is a separate connection/storage timeout in **milliseconds**,
 with a default of `1000`. PostgreSQL bounds each operation, including pool
 acquisition, with this timeout. Redis applies it to connection establishment and
 network reads/writes; a shorter caller context can cancel context-aware methods.
 
-A reservation lifetime does not terminate a handler or renew its reservation.
-Choose it above the expected total delivery duration. Actual execution time also
-depends on polling, worker availability and backend latency.
+A reservation lifetime does not terminate a handler. Choose it above the
+expected total delivery duration, including result persistence. Actual execution
+time also depends on polling, worker availability and backend latency.
+
+`LeaseRenew` extends a live token lease while the worker holds the reservation,
+including handler execution and saving the result. Each renewal requests a new
+lease of `Timeout` seconds and keeps the same token. Renewal stops when the
+attempt finishes or the broker returns `ErrLeaseLost`. A lost lease does not
+cancel the handler: delivery stays at least once. Redis brokers do not implement
+`LeaseRenewer`; `Init` fails if `LeaseRenew` is set for them instead of ignoring
+the setting. The default remains a fixed lease.
 
 ## Scheduling and saved state
 
@@ -150,9 +161,20 @@ and applies this rule:
 | At or above `Retry` | Acknowledge the job and retain its final state. |
 
 `Retry: 3` allows three failed attempts in total. `Retry: 0` and `Retry: 1` stop
-after the first failure. There is no configurable backoff in the current runtime.
-Handler errors, recovered panics and missing registered handlers all count as
-failures. A worker continues processing other jobs after any of these failures.
+after the first failure. The delay before the next one-shot attempt is 300
+seconds unless `Config.RetryDelay` is a positive whole number of seconds.
+Periodic jobs ignore that delay and use `Period`. Handler errors, recovered
+panics and missing registered handlers all count as failures. A worker continues
+processing other jobs after any of these failures.
+
+`OnExhausted` runs on the worker after the terminal acknowledgment succeeds. It
+does not run when acknowledgment fails, so a later recovery can finish that
+transition and invoke the callback then. The callback receives a copy of the
+saved job and may run on several workers at once. It must return quickly. A
+panic is logged and does not stop the worker. Linda does not publish a second
+queue for dead letters: the saved record remains, and the callback can enqueue
+a new ID on another queue if the application wants one. Reusing the exhausted
+ID is rejected by stores that treat the ID as still present.
 
 A job with `Period > 0` schedules its next delivery after `Period` seconds,
 including after a failure; `Retry` does not stop periodic execution. The delay is
@@ -174,6 +196,26 @@ if acknowledgment fails; handlers still need idempotence.
 Completed records remain in the saver until `Saver.Delete` removes them. Deleting
 a saved record does not remove its queue entry. Perform retention cleanup after
 the logical job has finished and is no longer pending.
+
+## Queue inspection and cancellation
+
+`linda.QueueStats(ctx, broker, queue)` asks a `QueueInspector` for a logical
+snapshot. Ready means claimable now, including due delayed entries and expired
+reservations. Reserved means a live lease or, on Redis, a reserved ID whose
+score is still in the future. Delayed means not yet due. Redis uses the client
+clock already used by migration. PostgreSQL uses the database clock. The counts
+are entries and can include duplicate Redis IDs. The call does not migrate or
+reserve, and the snapshot can be stale by the time the caller acts on it.
+
+`linda.Cancel(ctx, broker, queue, id)` removes ready and delayed entries for
+that ID and reports whether it removed any. A live reservation is not removed,
+so the worker currently running the job can still acknowledge or reschedule it.
+Cancel does not delete the saved record. On PostgreSQL an expired lease is
+claimable, so cancel deletes that row. On Redis an expired reservation stays in
+the reserved set until migration; cancel leaves it there.
+
+Brokers that do not implement these capabilities return an error from the
+helpers. Direct driver methods are also available.
 
 ## Shutdown and runtime ownership
 

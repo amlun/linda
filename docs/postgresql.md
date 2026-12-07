@@ -77,8 +77,11 @@ A complete example publishes a job, runs it, and stops:
 
 ```sh
 LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disable' \
-  go run ./example/postgres -migrate
+  go run ./examples/postgres -migrate
 ```
+
+`go run ./example/postgres -migrate` remains a supported entry point for this
+flow.
 
 Use `sslmode=disable` only for a local development connection. PostgreSQL's normal
 TLS options are passed through to pgx.
@@ -176,7 +179,21 @@ Delivery remains **at least once**. A handler may perform an external side effec
 before its lease expires or before the process crashes. A database transaction
 cannot undo that external side effect. Use idempotent handlers and set
 `Config.Timeout` above the longest expected execution time, including dispatch
-wait. Automatic lease renewal is not implemented.
+wait.
+
+`RenewLease` extends one live lease by a positive number of seconds and returns
+the same token with the new database expiry. It locks the row and rechecks the
+token and the database clock, so an expired or replaced lease returns
+`ErrLeaseLost` and changes nothing. `Config.LeaseRenew` makes Linda call it
+while a worker holds the reservation. The interval must be shorter than
+`Timeout`. Each renewal asks for a lease of `Timeout` seconds. Renewal does not
+stop the handler when the lease is lost.
+
+`QueueStats` counts claimable rows, live leases and future unleased rows for one
+queue. An expired lease counts as ready because it can be claimed directly.
+`Cancel` deletes a row that is not held by a live lease, including an expired
+one, and leaves the saved job in place. A live lease returns false and can still
+be acknowledged.
 
 The legacy `Reserve`/`Delete`/`Release` API remains available. `Reserve` with zero
 timeout consumes an eligible ID directly. A positive timeout creates a lease but

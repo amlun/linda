@@ -20,9 +20,12 @@ server and report connection failures.
 
 | Example | Behavior |
 | --- | --- |
+| [Redis quick start](../examples/redis/main.go) | Publishes one job with `Enqueue`, prints it and exits. |
+| [Delayed job](../examples/delayed/main.go) | Publishes a job with a two-second delay and exits after printing it. |
+| [Retry](../examples/retry/main.go) | Fails once, retries after `RetryDelay` of one second, then exits. |
+| [PostgreSQL](../examples/postgres/main.go) | Reads `LINDA_POSTGRES_URL`, optionally migrates, publishes one job and exits. [`example/postgres`](../example/postgres/main.go) is the same flow. |
 | [Redis publisher](../example/push_jobs/main.go) | Publishes one periodic job to local Redis using the original save/push API. |
 | [Redis consumer](../example/print_args/main.go) | Consumes the publisher's queue until a shutdown signal. |
-| [PostgreSQL](../example/postgres/main.go) | Reads `LINDA_POSTGRES_URL`, optionally migrates, publishes one job and exits after processing it. |
 
 The README also includes a complete Redis program using `Enqueue`; the
 [runtime guide](runtime.md#running-a-consumer) includes a complete consumer with

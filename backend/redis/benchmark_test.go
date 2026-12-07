@@ -111,6 +111,63 @@ func BenchmarkRedisSaverPutGet(b *testing.B) {
 	})
 }
 
+func BenchmarkRedisPollCycle(b *testing.B) {
+	runRedisBenchmarks(b, func(b *testing.B, rawURL string, server *miniredis.Miniredis) {
+		broker, queue := benchmarkRedisBroker(b, rawURL)
+		// A future ID keeps the delayed sorted set present without becoming ready.
+		if err := broker.Later(queue, "future", 3600); err != nil {
+			b.Fatal(err)
+		}
+		separate := func(b *testing.B) {
+			b.Helper()
+			if err := broker.Push(queue, "job"); err != nil {
+				b.Fatal(err)
+			}
+			broker.MigrateExpiredJobs(queue)
+			if id, err := broker.Reserve(queue, 60); err != nil || id != "job" {
+				b.Fatalf("Reserve = %q, %v", id, err)
+			}
+			if err := broker.Delete(queue, "job"); err != nil {
+				b.Fatal(err)
+			}
+		}
+		combined := func(b *testing.B) {
+			b.Helper()
+			if err := broker.Push(queue, "job"); err != nil {
+				b.Fatal(err)
+			}
+			if id, err := broker.ReserveReady(queue, 60); err != nil || id != "job" {
+				b.Fatalf("ReserveReady = %q, %v", id, err)
+			}
+			if err := broker.Delete(queue, "job"); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for _, tc := range []struct {
+			name string
+			run  func(*testing.B)
+		}{
+			{"separate", separate},
+			{"combined", combined},
+		} {
+			b.Run(tc.name, func(b *testing.B) {
+				tc.run(b) // Warm the pool and script cache.
+				before := 0
+				if server != nil {
+					before = server.CommandCount()
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					tc.run(b)
+				}
+				b.StopTimer()
+				reportRedisCommandMetric(b, server, before)
+			})
+		}
+	})
+}
+
 func BenchmarkRedisMigrationBatch(b *testing.B) {
 	for _, backlog := range []int{100, 10000} {
 		b.Run(fmt.Sprintf("backlog=%d", backlog), func(b *testing.B) {

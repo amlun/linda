@@ -39,6 +39,8 @@ services; database integration tests are enabled through environment variables.
 
 ## Quick start
 
+![Linda processing one Redis job](examples/videos/quickstart.gif)
+
 The following program publishes one job to Redis, processes it and exits after
 saving the result. Start Redis at `localhost:6379`, save the program in an
 application module and run it with `go run .`:
@@ -105,6 +107,8 @@ signals, see [running a consumer](docs/runtime.md#running-a-consumer).
 
 ### PostgreSQL
 
+![Linda processing one PostgreSQL job](examples/videos/postgres.gif)
+
 Open one shared store to make publishing and completion transactional. The following
 function assumes the schema has already been initialized with `store.Migrate(ctx)`;
 connection constructors never create tables:
@@ -127,18 +131,19 @@ For a consumer, pass views from that same store to `Init`, and close the store
 after `Run` returns. Independent factory calls create separate pools, even when
 their URLs are identical.
 
-From a repository checkout, run the complete PostgreSQL example against an
-existing local database:
+From a repository checkout, run the PostgreSQL example against an existing local
+database. `examples/postgres` and `example/postgres` are the same flow:
 
 ```sh
 LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disable&timeout=5000' \
-  go run ./example/postgres -migrate
+  go run ./examples/postgres -migrate
 ```
 
 It explicitly creates Linda's tables, prints `hello PostgreSQL` and exits. Omit
 `-migrate` once the tables exist. See the [PostgreSQL guide](docs/postgresql.md) for
 schema selection, migrations, leases and recovery. The connection string above
-uses local development TLS settings.
+uses local development TLS settings. Redis quick start, delayed delivery and
+retry programs live under [`examples/`](examples/README.md).
 
 ## Choose a backend
 
@@ -169,11 +174,22 @@ Redis broker queue names must not end in `:reserved` or `:delayed`. `Init` and
 | `Config.Timeout` | Reservation lifetime in seconds; it does not interrupt a handler. |
 | URL `timeout` | Connection/storage timeout in milliseconds; default `1000`. |
 
-One-shot failures below the limit retry after **300 seconds**. Handler errors,
-panics and missing handlers count as failures. Reservation leases are not renewed;
-allow time for dispatch, execution and result persistence when choosing their
-lifetime. See [runtime configuration and job state](docs/runtime.md) for the full
-execution model.
+One-shot failures below the limit retry after **300 seconds**, or after
+`Config.RetryDelay` when that value is a positive whole number of seconds.
+Handler errors, panics and missing handlers count as failures. Set
+`Config.OnExhausted` to observe a one-shot job after its final failure has been
+saved and acknowledged. Token leases stay fixed unless `Config.LeaseRenew` is
+set on a broker that implements `LeaseRenewer`; PostgreSQL does, and Redis does
+not, because Redis acknowledgments are not fenced by a token. Allow time for
+dispatch, execution and result persistence when choosing a lease lifetime. See
+[runtime configuration and job state](docs/runtime.md) for the full execution
+model.
+
+`QueueStats` and `Cancel` inspect or remove waiting work without reserving it.
+A live reservation is left for the worker that holds it. Details are in the
+[runtime guide](docs/runtime.md#queue-inspection-and-cancellation).
+
+![A Redis job failing once, then succeeding](examples/videos/retry.gif)
 
 ## Documentation
 

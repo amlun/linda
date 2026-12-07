@@ -25,7 +25,7 @@ unset it to select this mode.
 Check formatting and whitespace without traversing local dependency caches:
 
 ```sh
-gofmt -l *.go backend internal example
+gofmt -l *.go backend internal example examples
 git diff --check
 ```
 
@@ -112,8 +112,15 @@ LINDA_REDIS_URL='redis://localhost:6379/0' \
   go test -run '^$' -bench . -benchmem ./backend/redis
 ```
 
-Benchmarks cover publish/reserve/acknowledge, saver put/get and bounded migration
-with different backlog sizes. They use unique keys and clean up their own data.
-Miniredis timings include the Go server and Lua interpreter overhead; measure
-throughput and latency against a representative Redis deployment before making
-capacity decisions.
+Benchmarks cover publish/reserve/acknowledge, saver put/get, bounded migration
+with different backlog sizes, and the poll cycle. They use unique keys and clean
+up their own data. Miniredis timings include the Go server and Lua interpreter
+overhead; measure throughput and latency against a representative Redis
+deployment before making capacity decisions.
+
+`BenchmarkRedisPollCycle` compares the historical poll sequence
+(`MigrateExpiredJobs` plus `Reserve`) with `ReserveReady`, which does both in
+one script. The Linda poller uses `ReserveReady` for brokers that implement it
+and do not implement `LeaseBroker`. The workload also pushes and acknowledges
+one ID, and leaves one future delayed ID in place so migration inspects a
+sorted set. Compare `separate` and `combined` sub-benchmarks.

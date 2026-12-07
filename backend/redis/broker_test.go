@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -23,6 +24,9 @@ func TestRedisBrokerCloseAndUnconnected(t *testing.T) {
 			func() error { return broker.Delete("queue", "id") },
 			func() error { return broker.Release("queue", "id", 1) },
 			func() error { _, err := broker.Reserve("queue", 1); return err },
+			func() error { _, err := broker.ReserveReady("queue", 1); return err },
+			func() error { _, err := broker.QueueStats(context.Background(), "queue"); return err },
+			func() error { _, err := broker.Cancel(context.Background(), "queue", "id"); return err },
 		} {
 			if err := call(); !errors.Is(err, errRedisNotConnected) {
 				t.Fatalf("unconnected operation = %v; want not-connected error", err)
@@ -196,7 +200,7 @@ func TestRedisBrokerMigrationBoundedFIFO(t *testing.T) {
 }
 
 func TestRedisBrokerScriptsCacheAndReload(t *testing.T) {
-	for _, operation := range []string{"reserve", "release", "migrate"} {
+	for _, operation := range []string{"reserve", "release", "migrate", "reserve-ready"} {
 		t.Run(operation, func(t *testing.T) {
 			broker, server := newRedisTestBroker(t)
 			conn := redisTestConn(t, redisTestURL(server))
@@ -213,6 +217,8 @@ func TestRedisBrokerScriptsCacheAndReload(t *testing.T) {
 					mustRedisCommand(t, conn, "ZADD", fmt.Sprintf(ReservedQueueName, "scripts"), 1, "id")
 				case "migrate":
 					mustRedisCommand(t, conn, "ZADD", fmt.Sprintf(DelayedQueueName, "scripts"), 1, "id")
+				case "reserve-ready":
+					mustRedisCommand(t, conn, "RPUSH", fmt.Sprintf(QueueName, "scripts"), "id")
 				}
 				beforeCommands, beforeCount := len(commands()), server.CommandCount()
 				switch operation {
@@ -226,6 +232,10 @@ func TestRedisBrokerScriptsCacheAndReload(t *testing.T) {
 					}
 				case "migrate":
 					broker.MigrateExpiredJobs("scripts")
+				case "reserve-ready":
+					if id, err := broker.ReserveReady("scripts", 60); err != nil || id != "id" {
+						t.Fatalf("%s ReserveReady = %q, %v", phase, id, err)
+					}
 				}
 				var got []string
 				for _, command := range commands()[beforeCommands:] {

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/amlun/linda/backend"
 	"github.com/gomodule/redigo/redis"
 	"github.com/sirupsen/logrus"
 )
@@ -29,6 +30,15 @@ type Broker struct {
 	url  string
 	pool *redis.Pool
 }
+
+var (
+	_ backend.Broker             = (*Broker)(nil)
+	_ backend.ContextBroker      = (*Broker)(nil)
+	_ backend.QueueValidator     = (*Broker)(nil)
+	_ backend.QueueInspector     = (*Broker)(nil)
+	_ backend.JobCanceler        = (*Broker)(nil)
+	_ backend.ReserveReadyBroker = (*Broker)(nil)
+)
 
 // Connect validates the configuration and connects to the Redis backend.
 // A failed reconnect leaves the existing connection pool usable.
@@ -208,6 +218,104 @@ func (r *Broker) LaterContext(ctx context.Context, queue, id string, delay int64
 	defer conn.Close()
 	_, err = doRedisContext(conn, ctx, "ZADD", fmt.Sprintf(DelayedQueueName, queue), expires, id)
 	return err
+}
+
+// QueueStats reports logical depth for one queue and does not migrate or pop.
+// Due delayed IDs and expired reservations are counted as ready. The client
+// clock is the same clock MigrateExpiredJobs uses.
+func (r *Broker) QueueStats(ctx context.Context, queue string) (backend.QueueDepth, error) {
+	var depth backend.QueueDepth
+	if err := validateRedisQueue(queue); err != nil {
+		return depth, err
+	}
+	conn, err := r.connectionContext(ctx)
+	if err != nil {
+		return depth, err
+	}
+	defer conn.Close()
+	counts, err := redis.Int64s(doRedisScript(ctx, conn, queueStatsScript,
+		fmt.Sprintf(DelayedQueueName, queue),
+		fmt.Sprintf(ReservedQueueName, queue),
+		fmt.Sprintf(QueueName, queue),
+		time.Now().Unix(),
+	))
+	if err != nil {
+		return depth, err
+	}
+	if len(counts) != 3 {
+		return depth, fmt.Errorf("redis queue stats returned %d values", len(counts))
+	}
+	depth.Ready, depth.Reserved, depth.Delayed = counts[0], counts[1], counts[2]
+	return depth, nil
+}
+
+// Cancel removes ready and delayed copies of an ID. A live or expired
+// reservation is left for the worker that holds it, or for migration.
+// Cancel does not delete the saved record. Absent IDs return false, nil.
+func (r *Broker) Cancel(ctx context.Context, queue, id string) (bool, error) {
+	if err := validateRedisJobID(queue, id); err != nil {
+		return false, err
+	}
+	conn, err := r.connectionContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	removed, err := redis.Int(doRedisScript(ctx, conn, cancelScript,
+		fmt.Sprintf(QueueName, queue),
+		fmt.Sprintf(DelayedQueueName, queue),
+		id,
+	))
+	if err != nil {
+		return false, err
+	}
+	return removed > 0, nil
+}
+
+// ReserveReady migrates due work and reserves one ready ID in a single round
+// trip. Semantics match MigrateExpiredJobs followed by Reserve, including the
+// 100-ID batch and the decision to skip a reservation when timeout is zero.
+func (r *Broker) ReserveReady(queue string, timeout int64) (string, error) {
+	if err := validateRedisQueue(queue); err != nil {
+		return "", err
+	}
+	var expiry int64
+	reserve := 0
+	if timeout > 0 {
+		var err error
+		expiry, err = delayAt(timeout)
+		if err != nil {
+			return "", err
+		}
+		reserve = 1
+	} else if timeout < 0 {
+		return "", errors.New("redis delay must be nonnegative and fit a UNIX timestamp")
+	}
+	conn, err := r.connection()
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	reply, err := reserveReadyScript.Do(conn,
+		fmt.Sprintf(DelayedQueueName, queue),
+		fmt.Sprintf(ReservedQueueName, queue),
+		fmt.Sprintf(QueueName, queue),
+		time.Now().Unix(),
+		reserve,
+		expiry,
+		redisMigrationBatchSize,
+	)
+	id, err := redis.String(reply, err)
+	if errors.Is(err, redis.ErrNil) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", errors.New("redis ready queue contains an empty job ID")
+	}
+	return id, nil
 }
 
 // ValidateQueue checks naming rules without connecting to Redis. A ready queue

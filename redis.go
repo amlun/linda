@@ -11,11 +11,14 @@ type RedisSaver = redisdriver.Saver
 
 // Redis key formats and Lua sources remain available for compatibility.
 const (
-	QueueName         = redisdriver.QueueName
-	ReservedQueueName = redisdriver.ReservedQueueName
-	DelayedQueueName  = redisdriver.DelayedQueueName
-	JobInfoPrefix     = redisdriver.JobInfoPrefix
-	ReserveScript     = redisdriver.ReserveScript
-	ReleaseScript     = redisdriver.ReleaseScript
-	MigrateJobsScript = redisdriver.MigrateJobsScript
+	QueueName          = redisdriver.QueueName
+	ReservedQueueName  = redisdriver.ReservedQueueName
+	DelayedQueueName   = redisdriver.DelayedQueueName
+	JobInfoPrefix      = redisdriver.JobInfoPrefix
+	ReserveScript      = redisdriver.ReserveScript
+	ReleaseScript      = redisdriver.ReleaseScript
+	MigrateJobsScript  = redisdriver.MigrateJobsScript
+	QueueStatsScript   = redisdriver.QueueStatsScript
+	CancelScript       = redisdriver.CancelScript
+	ReserveReadyScript = redisdriver.ReserveReadyScript
 )

@@ -51,6 +51,11 @@ func Init(c Config, b Broker, s Saver) error {
 	if err := validateBrokerQueue(b, c.Queue); err != nil {
 		return err
 	}
+	if c.LeaseRenew > 0 {
+		if _, ok := b.(LeaseRenewer); !ok {
+			return errors.New("linda lease renewal requires a broker that implements LeaseRenewer")
+		}
+	}
 
 	for {
 		initMutex.Lock()
@@ -173,6 +178,13 @@ func (r *runtime) run() error {
 		w, err := newWorker(strconv.Itoa(i), r.broker, r.saver, r.config.Queue)
 		if err != nil {
 			return err
+		}
+		w.retryDelaySeconds = r.config.retryDelaySeconds
+		w.onExhausted = r.config.OnExhausted
+		if r.config.LeaseRenew > 0 {
+			w.leaseRenew = r.config.LeaseRenew
+			w.leaseTimeout = r.config.Timeout
+			w.renewer, _ = r.broker.(LeaseRenewer)
 		}
 		pool[i] = w
 	}

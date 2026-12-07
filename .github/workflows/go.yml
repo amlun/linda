@@ -56,7 +56,7 @@ jobs:
           go mod tidy -diff
       - name: Check formatting
         run: |
-          unformatted=$(gofmt -l *.go backend internal example)
+          unformatted=$(gofmt -l *.go backend internal example examples)
           test -z "$unformatted"
       - name: Static analysis
         run: go vet ./...
