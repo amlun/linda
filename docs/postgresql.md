@@ -6,10 +6,49 @@ Linda includes PostgreSQL broker and saver drivers built on pgx. The drivers use
 short database transactions; a handler runs after the reservation transaction has
 ended. The configured CI matrix includes PostgreSQL 16 and 18.
 
+## Same constructors as Redis
+
+`NewBroker` and `NewSaver` accept `postgres://` and `postgresql://` as well as
+`redis://` and `rediss://`. Pass the results to `Enqueue` and `Init` exactly as
+in the Redis quick start. Each call opens a pool of its own, including two calls
+with the same URL. Saving and publishing stay separate operations, and so do
+saving a result and acknowledging or rescheduling it.
+
+```go
+func connect(brokerURL, saverURL string) (linda.Broker, linda.Saver, error) {
+	b, err := linda.NewBroker(brokerURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, err := linda.NewSaver(saverURL)
+	if err != nil {
+		b.Close()
+		return nil, nil, err
+	}
+	return b, s, nil
+}
+```
+
+`brokerURL` and `saverURL` may be different schemes. A Redis broker with a
+PostgreSQL saver, or a PostgreSQL broker with a Redis saver, is a normal pair.
+[`examples/mixed`](../examples/mixed/main.go) runs the first of those. There is
+no transaction across the two stores. A publish failure can leave a saved job
+with no queue entry. A failed acknowledgement can leave the updated saver record
+while the ID is still queued. Handlers stay idempotent. Acknowledgment
+protection follows the broker.
+
+Call `Migrate` on a standalone PostgreSQL broker or saver before the first
+storage operation. Constructors do not create tables.
+
 ## Shared store
 
-Use one store when the broker and saver should commit together. This function
-publishes one job, processes it and drains before returning. It uses `context`,
+Use one store when both the broker and the saver are PostgreSQL and the saved
+record and the queue ID should commit together. Independent PostgreSQL drivers
+already provide lease-fenced acknowledgement; the shared store adds the
+cross-record transaction. It is the wrong tool for a Redis broker or a Redis
+saver, because those writes cannot join the PostgreSQL transaction.
+
+This function publishes one job, processes it and drains before returning. It uses `context`,
 `fmt`, `time` and the root `linda` package:
 
 ```go
@@ -77,8 +116,11 @@ A complete example publishes a job, runs it, and stops:
 
 ```sh
 LINDA_POSTGRES_URL='postgres://linda:password@localhost:5432/jobs?sslmode=disable' \
-  go run ./example/postgres -migrate
+  go run ./examples/postgres -migrate
 ```
+
+`go run ./example/postgres -migrate` remains a supported entry point for this
+flow.
 
 Use `sslmode=disable` only for a local development connection. PostgreSQL's normal
 TLS options are passed through to pgx.
@@ -176,7 +218,24 @@ Delivery remains **at least once**. A handler may perform an external side effec
 before its lease expires or before the process crashes. A database transaction
 cannot undo that external side effect. Use idempotent handlers and set
 `Config.Timeout` above the longest expected execution time, including dispatch
-wait. Automatic lease renewal is not implemented.
+wait.
+
+`RenewLease` extends one live lease by a positive number of seconds and returns
+the same token with the new database expiry. It locks the row and rechecks the
+token and the database clock, so an expired or replaced lease returns
+`ErrLeaseLost` and changes nothing. `Config.LeaseRenew` makes Linda call it for
+the whole hold, from the saved-record read through result persistence, on a
+concrete PostgreSQL broker. Embedding `*PostgresBroker` does not turn renewal
+on. The interval must be shorter than `Timeout`. The first wait is the earlier
+of that interval and half the time left on `ExpiresAt`. Each renewal asks for a
+lease of `Timeout` seconds. A transient error is retried; `ErrLeaseLost` stops
+renewal and does not cancel the handler.
+
+`QueueStats` counts claimable rows, live leases and future unleased rows for one
+queue. An expired lease counts as ready because it can be claimed directly.
+`Cancel` deletes a row that is not held by a live lease, including an expired
+one, and leaves the saved job in place. A live lease returns false and can still
+be acknowledged.
 
 The legacy `Reserve`/`Delete`/`Release` API remains available. `Reserve` with zero
 timeout consumes an eligible ID directly. A positive timeout creates a lease but

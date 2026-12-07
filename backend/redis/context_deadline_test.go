@@ -14,7 +14,7 @@ import (
 )
 
 func TestContextCommandDeadlineSourceAndPoolRecovery(t *testing.T) {
-	for _, method := range []string{"push", "later", "put", "get", "delete", "health check"} {
+	for _, method := range []string{"push", "later", "put", "get", "delete", "stats", "cancel", "health check"} {
 		for _, tc := range []struct {
 			name          string
 			driverTimeout time.Duration
@@ -129,7 +129,7 @@ func TestContextCommandRejectsCancelledContextBeforeSending(t *testing.T) {
 }
 
 func TestContextCommandsPreserveRedisErrors(t *testing.T) {
-	for _, method := range []string{"push", "later", "put", "get", "delete", "health check"} {
+	for _, method := range []string{"push", "later", "put", "get", "delete", "stats", "cancel", "health check"} {
 		t.Run(method, func(t *testing.T) {
 			server, _, call := newRedisContextCommand(t, method, time.Second)
 			const message = "ERR command refused"
@@ -175,6 +175,13 @@ func newRedisContextCommand(t *testing.T, method string, timeout time.Duration) 
 		return server, "GET", func(ctx context.Context) error { _, err := saver.GetContext(ctx, job.ID); return err }
 	case "delete":
 		return server, "DEL", func(ctx context.Context) error { return saver.DeleteContext(ctx, job.ID) }
+	case "stats":
+		return server, "EVALSHA", func(ctx context.Context) error { _, err := broker.QueueStats(ctx, job.Queue); return err }
+	case "cancel":
+		return server, "EVALSHA", func(ctx context.Context) error {
+			_, err := broker.Cancel(ctx, job.Queue, job.ID)
+			return err
+		}
 	case "health check":
 		return server, "PING", func(ctx context.Context) error {
 			conn, err := broker.connectionContext(ctx)

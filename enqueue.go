@@ -86,6 +86,11 @@ func Enqueue(ctx context.Context, broker Broker, saver Saver, job *Job, delay in
 }
 
 func atomicBackendFor(broker Broker, saver Saver) AtomicBackend {
+	// Promoted AtomicWith on a wrapper that embeds *PostgresBroker must not
+	// replace the wrapper's own persistence methods.
+	if embedsBuiltinBroker(broker) {
+		return nil
+	}
 	if atomic, ok := broker.(AtomicBroker); ok {
 		coordinator := atomic.AtomicWith(saver)
 		if !isNilDriver(coordinator) {

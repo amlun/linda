@@ -16,10 +16,13 @@ type Broker struct {
 }
 
 var (
-	_ backend.Broker        = (*Broker)(nil)
-	_ backend.LeaseBroker   = (*Broker)(nil)
-	_ backend.ContextBroker = (*Broker)(nil)
-	_ backend.AtomicBroker  = (*Broker)(nil)
+	_ backend.Broker         = (*Broker)(nil)
+	_ backend.LeaseBroker    = (*Broker)(nil)
+	_ backend.ContextBroker  = (*Broker)(nil)
+	_ backend.AtomicBroker   = (*Broker)(nil)
+	_ backend.QueueInspector = (*Broker)(nil)
+	_ backend.JobCanceler    = (*Broker)(nil)
+	_ backend.LeaseRenewer   = (*Broker)(nil)
 )
 
 func (b *Broker) connection() *resource {
@@ -256,4 +259,94 @@ func (b *Broker) LaterContext(ctx context.Context, queue, id string, delay int64
 	defer cancel()
 	_, err = r.pool.Exec(ctx, `INSERT INTO `+r.queue+` (queue, id, available_at) VALUES ($1, $2, clock_timestamp() + $3::bigint * interval '1 second')`, queue, id, delay)
 	return duplicateError(err)
+}
+
+// QueueStats counts claimable, live-leased and future rows for one queue.
+// Expired leases are ready because ReserveLease can claim them directly.
+// The database clock is authoritative, matching claim and acknowledgment.
+func (b *Broker) QueueStats(ctx context.Context, queue string) (backend.QueueDepth, error) {
+	var depth backend.QueueDepth
+	if err := validateText(queue, "queue"); err != nil {
+		return depth, err
+	}
+	r := b.connection()
+	ctx, cancel, err := r.operation(ctx)
+	if err != nil {
+		return depth, err
+	}
+	defer cancel()
+	err = r.pool.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE available_at <= statement_timestamp()),
+		count(*) FILTER (WHERE lease_token IS NOT NULL AND available_at > statement_timestamp()),
+		count(*) FILTER (WHERE lease_token IS NULL AND available_at > statement_timestamp())
+		FROM `+r.queue+` WHERE queue = $1`, queue).Scan(&depth.Ready, &depth.Reserved, &depth.Delayed)
+	return depth, err
+}
+
+// Cancel deletes a row that is not held by a live lease. Expired leases are
+// removed so they cannot be claimed again. A live reservation returns false
+// and stays in place. The saved job row is not deleted.
+func (b *Broker) Cancel(ctx context.Context, queue, id string) (bool, error) {
+	if err := validateRouting(queue, id); err != nil {
+		return false, err
+	}
+	r := b.connection()
+	ctx, cancel, err := r.operation(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer cancel()
+	tag, err := r.pool.Exec(ctx, `DELETE FROM `+r.queue+`
+		WHERE queue = $1 AND id = $2
+		AND (lease_token IS NULL OR available_at <= statement_timestamp())`, queue, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RenewLease pushes a live lease's expiry out by timeout seconds and keeps
+// the token. The database clock is checked after the row lock, so a lease
+// that expires or is replaced while this call waits returns ErrLeaseLost.
+func (b *Broker) RenewLease(ctx context.Context, reservation backend.Reservation, timeout int64) (backend.Reservation, error) {
+	var renewed backend.Reservation
+	if err := validateReservation(reservation); err != nil {
+		return renewed, err
+	}
+	if timeout <= 0 {
+		return renewed, errors.New("postgres lease timeout must be positive")
+	}
+	if err := validateDelay(timeout); err != nil {
+		return renewed, err
+	}
+	r := b.connection()
+	ctx, cancel, err := r.operation(ctx)
+	if err != nil {
+		return renewed, err
+	}
+	defer cancel()
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return renewed, err
+	}
+	defer tx.Rollback(ctx)
+	if err := lockReservation(ctx, tx, r, reservation); err != nil {
+		return renewed, err
+	}
+	err = tx.QueryRow(ctx, `UPDATE `+r.queue+`
+		SET available_at = clock_timestamp() + $4::bigint * interval '1 second'
+		WHERE queue = $1 AND id = $2 AND lease_token = $3 AND available_at > clock_timestamp()
+		RETURNING id, queue, lease_token, available_at`,
+		reservation.Queue, reservation.ID, reservation.Token, timeout).
+		Scan(&renewed.ID, &renewed.Queue, &renewed.Token, &renewed.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return backend.Reservation{}, backend.ErrLeaseLost
+	}
+	if err != nil {
+		return backend.Reservation{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return backend.Reservation{}, err
+	}
+	return renewed, nil
 }

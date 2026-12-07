@@ -24,6 +24,8 @@ type runtime struct {
 	broker Broker
 	saver  Saver
 
+	plan brokerPlan
+
 	quit       chan struct{}
 	runDone    chan struct{}
 	closed     chan struct{}
@@ -51,6 +53,10 @@ func Init(c Config, b Broker, s Saver) error {
 	if err := validateBrokerQueue(b, c.Queue); err != nil {
 		return err
 	}
+	plan := planBroker(b)
+	if c.LeaseRenew > 0 && plan.renew == nil {
+		return errors.New("linda lease renewal requires a broker that implements LeaseRenewer")
+	}
 
 	for {
 		initMutex.Lock()
@@ -59,6 +65,7 @@ func Init(c Config, b Broker, s Saver) error {
 				config:  c,
 				broker:  b,
 				saver:   s,
+				plan:    plan,
 				quit:    make(chan struct{}),
 				runDone: make(chan struct{}),
 				closed:  make(chan struct{}),
@@ -162,7 +169,7 @@ func (r *runtime) run() error {
 	// failure cannot leave a poller or worker behind.
 	pollers := make([]*poller, r.config.PollerNum)
 	for i := range pollers {
-		p, err := newPoller(r.broker, r.quit)
+		p, err := newPlannedPoller(r.broker, r.plan, r.quit)
 		if err != nil {
 			return err
 		}
@@ -170,9 +177,18 @@ func (r *runtime) run() error {
 	}
 	pool := make([]*worker, r.config.WorkerNum)
 	for i := range pool {
-		w, err := newWorker(strconv.Itoa(i), r.broker, r.saver, r.config.Queue)
+		w, err := newPlannedWorker(strconv.Itoa(i), r.broker, r.saver, r.config.Queue, r.plan)
 		if err != nil {
 			return err
+		}
+		w.retryDelaySeconds = r.config.retryDelaySeconds
+		w.onExhausted = r.config.OnExhausted
+		if r.config.LeaseRenew > 0 {
+			w.leaseRenew = r.config.LeaseRenew
+			w.leaseTimeout = r.config.Timeout
+		} else {
+			// The plan may name a renewer. Renewal stays off until configured.
+			w.renewer = nil
 		}
 		pool[i] = w
 	}

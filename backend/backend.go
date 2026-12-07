@@ -99,3 +99,47 @@ type AtomicBackend interface {
 type AtomicBroker interface {
 	AtomicWith(saver Saver) AtomicBackend
 }
+
+// QueueDepth is a logical snapshot of one queue. Ready counts entries that can
+// be claimed now, including delayed entries that are already due and reservations
+// whose lease has expired. Reserved counts live reservations. Delayed counts
+// entries scheduled for the future. Drivers may use their own clock: Redis uses
+// the client clock that migration already uses, and PostgreSQL uses the database
+// clock. Counts are entries, not necessarily distinct IDs.
+type QueueDepth struct {
+	Ready    int64
+	Reserved int64
+	Delayed  int64
+}
+
+// QueueInspector is an optional Broker capability for operational snapshots.
+// It must not reserve, migrate, or otherwise change queue membership.
+type QueueInspector interface {
+	QueueStats(ctx context.Context, queue string) (QueueDepth, error)
+}
+
+// JobCanceler is an optional Broker capability. Cancel removes one ID from the
+// ready and delayed queues and reports whether it removed anything. A live
+// reservation is left in place so the worker holding it can still finish.
+// Cancel does not delete the saved job record.
+type JobCanceler interface {
+	Cancel(ctx context.Context, queue, id string) (bool, error)
+}
+
+// LeaseRenewer is an optional Broker capability for token-based reservations.
+// RenewLease extends a live lease by timeout seconds, keeps the same token, and
+// rejects an expired or superseded reservation with ErrLeaseLost. Linda uses it
+// only when Config.LeaseRenew is positive.
+type LeaseRenewer interface {
+	RenewLease(ctx context.Context, reservation Reservation, timeout int64) (Reservation, error)
+}
+
+// ReserveReadyBroker is an optional Broker capability for drivers that migrate
+// expired IDs separately from Reserve. ReserveReady performs that migration and
+// then reserves one ready ID, preserving the order and batch limits of
+// MigrateExpiredJobs followed by Reserve. Linda's poller uses it instead of
+// those two calls when the broker does not implement LeaseBroker. A failure
+// must not drop an ID that the separate calls would have kept.
+type ReserveReadyBroker interface {
+	ReserveReady(queue string, timeout int64) (string, error)
+}

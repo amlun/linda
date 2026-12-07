@@ -115,9 +115,22 @@ func run() error {
 }
 ```
 
-For PostgreSQL, obtain the broker and saver from one `NewPostgres` store to enable
-transactional completion. The [PostgreSQL example](../example/postgres/main.go)
-includes publishing, optional migration and shutdown in a single program.
+`NewBroker` and `NewSaver` also accept `postgres://` and `postgresql://`. Each
+call opens its own pool, so the same URL twice, or a Redis URL paired with a
+PostgreSQL URL, stays two independent drivers. `Enqueue` saves and then publishes.
+Workers save and then acknowledge or reschedule. That is the right construction
+for Redis/Redis and for mixed pairs. [`examples/mixed`](../examples/mixed/main.go)
+publishes through a Redis broker and a PostgreSQL saver.
+
+Use `NewPostgres` only when both sides are PostgreSQL and the saved job and the
+queue ID should commit together. Pass `store.Broker()` and `store.Saver()` from
+that one store to `Enqueue` and `Init`, and close the store after `Run` returns.
+[`examples/postgres`](../examples/postgres/main.go) and
+[`example/postgres`](../example/postgres/main.go) take that path: a failed publish
+does not leave a saved job without a queue entry, and a failed completion does
+not leave a new saved state beside a still-queued ID. The transaction still
+covers only Linda's tables. Handler side effects stay the application's concern,
+and handlers remain idempotent. See [when to share a store](postgresql.md#same-constructors-as-redis).
 
 ### Configuration
 
@@ -128,15 +141,32 @@ includes publishing, optional migration and shutdown in a single program.
 | `Interval` | `time.Duration` | Positive pause after an empty or unsuccessful poll. Backlogged queues are consumed continuously. |
 | `PollerNum` | Count | Zero defaults to one; negative values are rejected. |
 | `WorkerNum` | Count | Positive number of concurrent workers. |
+| `RetryDelay` | `time.Duration` | Whole seconds. Zero keeps the 300 second retry delay. A negative value or a fractional second is rejected. |
+| `OnExhausted` | Function | Called after a one-shot job reaches `Retry` and that terminal state has been saved and acknowledged. Nil keeps the historical behavior. |
+| `LeaseRenew` | `time.Duration` | Zero disables renewal. A positive interval must be shorter than `Timeout` and requires `LeaseRenewer`. |
 
 The URL `timeout` is a separate connection/storage timeout in **milliseconds**,
 with a default of `1000`. PostgreSQL bounds each operation, including pool
 acquisition, with this timeout. Redis applies it to connection establishment and
 network reads/writes; a shorter caller context can cancel context-aware methods.
 
-A reservation lifetime does not terminate a handler or renew its reservation.
-Choose it above the expected total delivery duration. Actual execution time also
-depends on polling, worker availability and backend latency.
+A reservation lifetime does not terminate a handler. Choose it above the
+expected total delivery duration, including result persistence. Actual execution
+time also depends on polling, worker availability and backend latency.
+
+`LeaseRenew` extends a live token lease for the whole time the worker holds it:
+reading the saved record, running the handler, and saving the result. The first
+renewal is scheduled for the earlier of `LeaseRenew` and half the time remaining
+until `ExpiresAt`, so a reservation that is already partly consumed is extended
+before it expires. Later renewals use the expiry returned by the broker. Each
+renewal requests a new lease of `Timeout` seconds and keeps the same token.
+Renewal stops when the attempt finishes or the broker returns `ErrLeaseLost`.
+Any other error is logged and retried until one of those happens. A lost lease
+does not cancel the handler: delivery stays at least once. `Init` enables this
+only for a concrete PostgreSQL broker or a broker that implements `LeaseRenewer`
+itself. Embedding `*PostgresBroker` does not inherit renewal, and a Redis broker
+cannot renew; `Init` rejects the interval in both cases. The default remains a
+fixed lease.
 
 ## Scheduling and saved state
 
@@ -146,13 +176,24 @@ and applies this rule:
 
 | Consecutive failures | Result |
 | --- | --- |
-| Below `Retry` | Schedule another attempt after 300 seconds. |
+| Below `Retry` | Schedule another attempt after `RetryDelay`, or after 300 seconds when that delay is zero. |
 | At or above `Retry` | Acknowledge the job and retain its final state. |
 
 `Retry: 3` allows three failed attempts in total. `Retry: 0` and `Retry: 1` stop
-after the first failure. There is no configurable backoff in the current runtime.
-Handler errors, recovered panics and missing registered handlers all count as
-failures. A worker continues processing other jobs after any of these failures.
+after the first failure. The delay before the next one-shot attempt is 300
+seconds unless `Config.RetryDelay` is a positive whole number of seconds.
+Periodic jobs ignore that delay and use `Period`. Handler errors, recovered
+panics and missing registered handlers all count as failures. A worker continues
+processing other jobs after any of these failures.
+
+`OnExhausted` runs on the worker after the terminal acknowledgment succeeds. It
+does not run when acknowledgment fails, so a later recovery can finish that
+transition and invoke the callback then. The callback receives a copy of the
+saved job and may run on several workers at once. It must return quickly. A
+panic is logged and does not stop the worker. Linda does not publish a second
+queue for dead letters: the saved record remains, and the callback can enqueue
+a new ID on another queue if the application wants one. Reusing the exhausted
+ID is rejected by stores that treat the ID as still present.
 
 A job with `Period > 0` schedules its next delivery after `Period` seconds,
 including after a failure; `Retry` does not stop periodic execution. The delay is
@@ -175,6 +216,26 @@ Completed records remain in the saver until `Saver.Delete` removes them. Deletin
 a saved record does not remove its queue entry. Perform retention cleanup after
 the logical job has finished and is no longer pending.
 
+## Queue inspection and cancellation
+
+`linda.QueueStats(ctx, broker, queue)` asks a `QueueInspector` for a logical
+snapshot. Ready means claimable now, including due delayed entries and expired
+reservations. Reserved means a live lease or, on Redis, a reserved ID whose
+score is still in the future. Delayed means not yet due. Redis uses the client
+clock already used by migration. PostgreSQL uses the database clock. The counts
+are entries and can include duplicate Redis IDs. The call does not migrate or
+reserve, and the snapshot can be stale by the time the caller acts on it.
+
+`linda.Cancel(ctx, broker, queue, id)` removes ready and delayed entries for
+that ID and reports whether it removed any. A live reservation is not removed,
+so the worker currently running the job can still acknowledge or reschedule it.
+Cancel does not delete the saved record. On PostgreSQL an expired lease is
+claimable, so cancel deletes that row. On Redis an expired reservation stays in
+the reserved set until migration; cancel leaves it there.
+
+Brokers that do not implement these capabilities return an error from the
+helpers. Direct driver methods are also available.
+
 ## Shutdown and runtime ownership
 
 `Run` blocks until shutdown and rejects a second concurrent call with
@@ -194,10 +255,15 @@ Legacy polling calls retain their driver's timeout behavior. An undelivered
 reservation is left for expiry recovery. Active handlers must return for
 shutdown to finish; Linda does not forcibly interrupt them.
 
-After shutdown, initialize a new runtime with open drivers. Calling `Init` while
-already initialized keeps the existing configuration and drivers. For a shared
-PostgreSQL store, the application closes the store after `Run` returns; runtime
-shutdown detaches its views without closing the store's shared pool.
+`Init` binds one broker, one saver and the dispatch plan for that pair. The plan
+records whether this exact value is a concrete Redis or PostgreSQL driver, or a
+broker that declares lease and renewal methods itself. Wrappers that only embed
+a built-in driver stay on `Reserve`, `MigrateExpiredJobs`, `Delete` and `Release`,
+so their overrides run. A second `Init` while that runtime exists keeps the
+original broker, saver, configuration and plan. After shutdown, initialize again
+with open drivers. For a shared PostgreSQL store, the application closes the
+store after `Run` returns; runtime shutdown detaches its views without closing
+the store's shared pool.
 
 ## Delivery and recovery
 
@@ -217,9 +283,14 @@ those effects.
 | PostgreSQL completion has an expired or replaced token | `ErrLeaseLost`; transactional `Finish` changes neither saved state nor queue state. |
 | A transaction's `COMMIT` response is lost | The outcome may be unknown. Inspect saved data and queue/lease state before retrying. |
 
-A shared store cannot join an application's independently opened SQL transaction.
-Its atomic operations cover Linda's own job and queue tables. If a handler changes
-other systems, coordinate their delivery and idempotence in the application.
+Redis/Redis and mixed Redis/PostgreSQL pairs always take the independent rows
+above. Only views from one `NewPostgres` store take the shared-store rows.
+Acknowledgment protection still follows the broker: a Redis broker deletes by
+job ID, and a PostgreSQL broker checks a live lease token even when its saver is
+Redis. A shared store cannot join an application's independently opened SQL
+transaction. Its atomic operations cover Linda's own job and queue tables. If a
+handler changes other systems, coordinate their delivery and idempotence in the
+application.
 
 ### Error matching
 

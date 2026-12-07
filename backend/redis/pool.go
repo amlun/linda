@@ -135,6 +135,18 @@ func doRedisContext(conn redis.Conn, ctx context.Context, command string, args .
 	return redis.DoContext(conn, redisIOContext{ctx}, command, args...)
 }
 
+func doRedisScript(ctx context.Context, conn redis.Conn, script *redis.Script, keysAndArgs ...interface{}) (interface{}, error) {
+	if ctx == nil {
+		return nil, errors.New("redis context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Hide the caller's deadline the same way commands do: cancellation still
+	// arrives through Done, while the pool's network timeout stays in force.
+	return script.DoContext(redisIOContext{ctx}, conn, keysAndArgs...)
+}
+
 func getRedisConnection(pool *redis.Pool) (redis.Conn, error) {
 	return getRedisConnectionContext(context.Background(), pool)
 }
